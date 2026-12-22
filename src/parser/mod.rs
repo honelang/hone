@@ -733,15 +733,20 @@ impl Parser {
 
         let name = self.expect_ident("function name")?;
 
-        // Parse parameter list
+        // Parse parameter list (supports multi-line params and optional trailing comma)
         self.expect(&TokenKind::LeftParen)?;
+        self.skip_newlines();
         let mut params = Vec::new();
         while !self.check(&TokenKind::RightParen) {
-            if !params.is_empty() {
-                self.expect(&TokenKind::Comma)?;
-            }
             let param = self.expect_ident("parameter name")?;
             params.push(param);
+            self.skip_newlines();
+            if self.check(&TokenKind::Comma) {
+                self.advance();
+                self.skip_newlines();
+            } else {
+                break;
+            }
         }
         self.expect(&TokenKind::RightParen)?;
 
@@ -1387,15 +1392,20 @@ impl Parser {
         loop {
             match &self.current().kind {
                 TokenKind::LeftParen => {
-                    // Function call
+                    // Function call (supports multi-line argument lists and optional trailing comma)
                     let start_loc = expr.location().clone();
                     self.advance();
+                    self.skip_newlines();
                     let mut args = Vec::new();
 
                     while !self.check(&TokenKind::RightParen) {
                         args.push(self.parse_expr()?);
-                        if !self.check(&TokenKind::RightParen) {
-                            self.expect(&TokenKind::Comma)?;
+                        self.skip_newlines();
+                        if self.check(&TokenKind::Comma) {
+                            self.advance();
+                            self.skip_newlines();
+                        } else {
+                            break;
                         }
                     }
 
@@ -1412,7 +1422,9 @@ impl Parser {
                     // Index access
                     let start_loc = expr.location().clone();
                     self.advance();
+                    self.skip_newlines();
                     let index = self.parse_expr()?;
+                    self.skip_newlines();
                     self.expect(&TokenKind::RightBracket)?;
                     let end_loc = self.previous_location();
 
@@ -1541,9 +1553,11 @@ impl Parser {
                 self.parse_object()
             }
             TokenKind::LeftParen => {
-                // Parenthesized expression
+                // Parenthesized expression (supports multi-line expressions)
                 self.advance();
+                self.skip_newlines();
                 let expr = self.parse_expr()?;
+                self.skip_newlines();
                 self.expect(&TokenKind::RightParen)?;
                 let end_loc = self.previous_location();
                 Ok(Expr::Paren(Box::new(expr), start_loc.span_to(&end_loc)))

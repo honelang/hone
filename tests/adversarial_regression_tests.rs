@@ -1161,3 +1161,26 @@ fn test_compile_at_ref_in_git_subdirectory() {
     let old_val = hone::compile_at_ref(&file.canonicalize().unwrap(), "HEAD").unwrap();
     assert_eq!(old_val.get_path(&["replicas"]), Some(&Value::Int(1)));
 }
+
+#[test]
+fn test_multiline_function_calls_params_and_parens() {
+    let source = r#"
+fn combine(
+  a,
+  b,
+  c,
+) {
+  (
+    a + b + c
+  )
+}
+
+result: combine(
+  1,
+  2,
+  3,
+)
+"#;
+    let val = compile_str(source).unwrap();
+    assert_eq!(val.get_path(&["result"]), Some(&Value::Int(6)));
+}
