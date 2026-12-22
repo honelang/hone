@@ -72,6 +72,20 @@ pub fn call_builtin(
         "clamp" => builtin_clamp(args, location, source),
         "reverse" => builtin_reverse(args, location, source),
         "slice" => builtin_slice(args, location, source),
+        // Production config builtins
+        "dig" => builtin_dig(args, location, source),
+        "coalesce" => builtin_coalesce(args, location, source),
+        "parse_bool" => builtin_parse_bool(args, location, source),
+        "deep_merge" => builtin_deep_merge(args, location, source),
+        "from_yaml" => builtin_from_yaml(args, location, source),
+        "to_yaml" => builtin_to_yaml(args, location, source),
+        "regex_match" => builtin_regex_match(args, location, source),
+        "regex_replace" => builtin_regex_replace(args, location, source),
+        "trim_prefix" => builtin_trim_prefix(args, location, source),
+        "trim_suffix" => builtin_trim_suffix(args, location, source),
+        "title" => builtin_title(args, location, source),
+        "omit" => builtin_omit(args, location, source),
+        "pick" => builtin_pick(args, location, source),
         _ => Err(HoneError::undefined_variable(
             source.to_string(),
             location,
@@ -128,6 +142,19 @@ pub fn is_builtin(name: &str) -> bool {
             | "clamp"
             | "reverse"
             | "slice"
+            | "dig"
+            | "coalesce"
+            | "parse_bool"
+            | "deep_merge"
+            | "from_yaml"
+            | "to_yaml"
+            | "regex_match"
+            | "regex_replace"
+            | "trim_prefix"
+            | "trim_suffix"
+            | "title"
+            | "omit"
+            | "pick"
     )
 }
 
@@ -834,17 +861,14 @@ fn builtin_abs(args: Vec<Value>, location: &SourceLocation, source: &str) -> Hon
 
 // ── P1 builtins ────────────────────────────────────────────────────────
 
-/// unique(array) -> array (preserves first occurrence order)
+/// unique(array) -> array (preserves first occurrence order, type-aware)
 fn builtin_unique(args: Vec<Value>, location: &SourceLocation, source: &str) -> HoneResult<Value> {
     check_arity("unique", &args, 1, location, source)?;
     match &args[0] {
         Value::Array(arr) => {
-            let mut seen = Vec::new();
-            let mut result = Vec::new();
+            let mut result: Vec<Value> = Vec::new();
             for item in arr {
-                let json_key = format!("{}", item);
-                if !seen.contains(&json_key) {
-                    seen.push(json_key);
+                if !result.iter().any(|existing| existing.equals(item)) {
                     result.push(item.clone());
                 }
             }
@@ -876,7 +900,7 @@ fn builtin_type_of(args: Vec<Value>, location: &SourceLocation, source: &str) ->
     Ok(Value::String(args[0].type_name().to_string()))
 }
 
-/// substring(string, start, end?) -> string
+/// substring(string, start, end?) -> string (supports negative indices)
 fn builtin_substring(
     args: Vec<Value>,
     location: &SourceLocation,
@@ -892,16 +916,17 @@ fn builtin_substring(
         ));
     }
     let s = expect_string("substring", &args[0], location, source)?;
-    let start = expect_int("substring", &args[1], location, source)? as usize;
     let chars: Vec<char> = s.chars().collect();
+    let len = chars.len() as i64;
+    let start = normalize_index(expect_int("substring", &args[1], location, source)?, len) as usize;
     let end = if args.len() == 3 {
-        expect_int("substring", &args[2], location, source)? as usize
+        normalize_index(expect_int("substring", &args[2], location, source)?, len) as usize
     } else {
         chars.len()
     };
     let start = start.min(chars.len());
     let end = end.min(chars.len());
-    if start > end {
+    if start >= end {
         return Ok(Value::String(String::new()));
     }
     Ok(Value::String(chars[start..end].iter().collect()))
@@ -1067,6 +1092,421 @@ fn normalize_index(idx: i64, len: i64) -> i64 {
     } else {
         idx.min(len)
     }
+}
+
+// ── Production config builtins ──────────────────────────────────────────
+
+/// dig(obj, key1, key2, ..., default) or dig(obj, "a.b.c", default) -> value
+/// Safely navigates nested objects/arrays; returns `default` if any intermediate
+/// key is missing/null/non-indexable or if the resolved value is null.
+/// When a single string key contains `.` and is not present literally on `obj`,
+/// it is split on `.` for convenient dotted-path traversal.
+fn builtin_dig(args: Vec<Value>, location: &SourceLocation, source: &str) -> HoneResult<Value> {
+    if args.len() < 3 {
+        return Err(arity_error(
+            "dig",
+            "at least 3",
+            args.len(),
+            location,
+            source,
+        ));
+    }
+    let default_val = args.last().unwrap();
+    let path = &args[1..args.len() - 1];
+    let mut current = &args[0];
+
+    // Convenience: `dig(obj, "a.b.c", default)` splits on `.` unless `"a.b.c"` is a literal key
+    if path.len() == 1 {
+        if let (Value::Object(obj), Value::String(k)) = (current, &path[0]) {
+            if let Some(v) = obj.get(k) {
+                return if v.is_null() {
+                    Ok(default_val.clone())
+                } else {
+                    Ok(v.clone())
+                };
+            }
+            if k.contains('.') {
+                for seg in k.split('.') {
+                    match current {
+                        Value::Object(map) => match map.get(seg) {
+                            Some(v) if !v.is_null() => current = v,
+                            _ => return Ok(default_val.clone()),
+                        },
+                        Value::Array(arr) => {
+                            if let Ok(idx) = seg.parse::<usize>() {
+                                match arr.get(idx) {
+                                    Some(v) if !v.is_null() => current = v,
+                                    _ => return Ok(default_val.clone()),
+                                }
+                            } else {
+                                return Ok(default_val.clone());
+                            }
+                        }
+                        _ => return Ok(default_val.clone()),
+                    }
+                }
+                return if current.is_null() {
+                    Ok(default_val.clone())
+                } else {
+                    Ok(current.clone())
+                };
+            }
+            return Ok(default_val.clone());
+        }
+    }
+
+    for key in path {
+        match (current, key) {
+            (Value::Object(obj), Value::String(k)) => match obj.get(k) {
+                Some(v) if !v.is_null() => current = v,
+                _ => return Ok(default_val.clone()),
+            },
+            (Value::Array(arr), Value::Int(i)) if *i >= 0 => match arr.get(*i as usize) {
+                Some(v) if !v.is_null() => current = v,
+                _ => return Ok(default_val.clone()),
+            },
+            _ => return Ok(default_val.clone()),
+        }
+    }
+
+    if current.is_null() {
+        Ok(default_val.clone())
+    } else {
+        Ok(current.clone())
+    }
+}
+
+/// Check whether a value is considered "empty" for coalesce()
+fn is_empty_value(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) => false,
+    }
+}
+
+/// coalesce(a, b, ...) -> first non-null, non-empty value (or last value if all empty)
+fn builtin_coalesce(
+    args: Vec<Value>,
+    location: &SourceLocation,
+    source: &str,
+) -> HoneResult<Value> {
+    if args.is_empty() {
+        return Err(arity_error("coalesce", "at least 1", 0, location, source));
+    }
+    for arg in &args[..args.len() - 1] {
+        if !is_empty_value(arg) {
+            return Ok(arg.clone());
+        }
+    }
+    Ok(args.into_iter().last().unwrap())
+}
+
+/// parse_bool(value) -> bool
+/// Strictly parses boolean values and boolean-like strings ("true"/"false"/"yes"/"no"/"1"/"0").
+/// Unlike `to_bool()`, `parse_bool("false")` returns `false` instead of `true`.
+fn builtin_parse_bool(
+    args: Vec<Value>,
+    location: &SourceLocation,
+    source: &str,
+) -> HoneResult<Value> {
+    check_arity("parse_bool", &args, 1, location, source)?;
+    match &args[0] {
+        Value::Bool(b) => Ok(Value::Bool(*b)),
+        Value::Int(0) => Ok(Value::Bool(false)),
+        Value::Int(1) => Ok(Value::Bool(true)),
+        Value::String(s) => match s.trim().to_lowercase().as_str() {
+            "true" | "yes" | "1" | "on" => Ok(Value::Bool(true)),
+            "false" | "no" | "0" | "off" => Ok(Value::Bool(false)),
+            _ => Err(HoneError::TypeMismatch {
+                src: source.to_string(),
+                span: (location.offset, location.length).into(),
+                expected: "boolean string (true/false/yes/no/1/0/on/off)".to_string(),
+                found: format!("'{}'", s),
+                help: "pass a valid boolean value or string to parse_bool()".to_string(),
+            }),
+        },
+        other => Err(type_error(
+            "parse_bool",
+            "bool, int (0/1), or boolean string",
+            other.type_name(),
+            location,
+            source,
+        )),
+    }
+}
+
+/// deep_merge(obj1, obj2, ...) -> object (recursive deep merge, right wins)
+fn builtin_deep_merge(
+    args: Vec<Value>,
+    location: &SourceLocation,
+    source: &str,
+) -> HoneResult<Value> {
+    if args.is_empty() {
+        return Err(arity_error("deep_merge", "at least 1", 0, location, source));
+    }
+    let mut iter = args.into_iter();
+    let first = iter.next().unwrap();
+    if !matches!(first, Value::Object(_)) {
+        return Err(type_error(
+            "deep_merge",
+            "object",
+            first.type_name(),
+            location,
+            source,
+        ));
+    }
+    let mut acc = first;
+    for arg in iter {
+        if !matches!(arg, Value::Object(_)) {
+            return Err(type_error(
+                "deep_merge",
+                "object",
+                arg.type_name(),
+                location,
+                source,
+            ));
+        }
+        acc = super::merge::merge_values(acc, arg, super::merge::MergeStrategy::Normal);
+    }
+    Ok(acc)
+}
+
+/// Convert a serde_yaml::Value to Hone Value
+fn from_serde_yaml(yaml: serde_yaml::Value) -> Value {
+    match yaml {
+        serde_yaml::Value::Null => Value::Null,
+        serde_yaml::Value::Bool(b) => Value::Bool(b),
+        serde_yaml::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::Int(i)
+            } else {
+                Value::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_yaml::Value::String(s) => Value::String(s),
+        serde_yaml::Value::Sequence(seq) => {
+            Value::Array(seq.into_iter().map(from_serde_yaml).collect())
+        }
+        serde_yaml::Value::Mapping(map) => {
+            let mut obj = IndexMap::new();
+            for (k, v) in map {
+                let key = match k {
+                    serde_yaml::Value::String(s) => s,
+                    serde_yaml::Value::Number(n) => n.to_string(),
+                    serde_yaml::Value::Bool(b) => b.to_string(),
+                    serde_yaml::Value::Null => "null".to_string(),
+                    other => format!("{:?}", other),
+                };
+                obj.insert(key, from_serde_yaml(v));
+            }
+            Value::Object(obj)
+        }
+        serde_yaml::Value::Tagged(tagged) => from_serde_yaml(tagged.value),
+    }
+}
+
+/// from_yaml(string) -> value
+fn builtin_from_yaml(
+    args: Vec<Value>,
+    location: &SourceLocation,
+    source: &str,
+) -> HoneResult<Value> {
+    check_arity("from_yaml", &args, 1, location, source)?;
+    let s = expect_string("from_yaml", &args[0], location, source)?;
+    let parsed: serde_yaml::Value =
+        serde_yaml::from_str(s).map_err(|e| HoneError::TypeMismatch {
+            src: source.to_string(),
+            span: (location.offset, location.length).into(),
+            expected: "valid YAML string".to_string(),
+            found: format!("parse error: {}", e),
+            help: "the input string is not valid YAML".to_string(),
+        })?;
+    Ok(from_serde_yaml(parsed))
+}
+
+/// to_yaml(value) -> string
+fn builtin_to_yaml(args: Vec<Value>, location: &SourceLocation, source: &str) -> HoneResult<Value> {
+    check_arity("to_yaml", &args, 1, location, source)?;
+    let yaml_str = crate::emitter::emit(&args[0], crate::emitter::OutputFormat::Yaml)?;
+    Ok(Value::String(yaml_str))
+}
+
+/// regex_match(pattern, string) -> bool
+fn builtin_regex_match(
+    args: Vec<Value>,
+    location: &SourceLocation,
+    source: &str,
+) -> HoneResult<Value> {
+    check_arity("regex_match", &args, 2, location, source)?;
+    let pattern = expect_string("regex_match", &args[0], location, source)?;
+    let text = expect_string("regex_match", &args[1], location, source)?;
+    let re = regex::Regex::new(pattern).map_err(|e| HoneError::TypeMismatch {
+        src: source.to_string(),
+        span: (location.offset, location.length).into(),
+        expected: "valid regex pattern".to_string(),
+        found: format!("'{}' ({})", pattern, e),
+        help: "provide a valid regular expression to regex_match()".to_string(),
+    })?;
+    Ok(Value::Bool(re.is_match(text)))
+}
+
+/// regex_replace(string, pattern, replacement) -> string
+fn builtin_regex_replace(
+    args: Vec<Value>,
+    location: &SourceLocation,
+    source: &str,
+) -> HoneResult<Value> {
+    check_arity("regex_replace", &args, 3, location, source)?;
+    let text = expect_string("regex_replace", &args[0], location, source)?;
+    let pattern = expect_string("regex_replace", &args[1], location, source)?;
+    let replacement = expect_string("regex_replace", &args[2], location, source)?;
+    let re = regex::Regex::new(pattern).map_err(|e| HoneError::TypeMismatch {
+        src: source.to_string(),
+        span: (location.offset, location.length).into(),
+        expected: "valid regex pattern".to_string(),
+        found: format!("'{}' ({})", pattern, e),
+        help: "provide a valid regular expression to regex_replace()".to_string(),
+    })?;
+    Ok(Value::String(
+        re.replace_all(text, replacement).into_owned(),
+    ))
+}
+
+/// trim_prefix(string, prefix) -> string
+fn builtin_trim_prefix(
+    args: Vec<Value>,
+    location: &SourceLocation,
+    source: &str,
+) -> HoneResult<Value> {
+    check_arity("trim_prefix", &args, 2, location, source)?;
+    let s = expect_string("trim_prefix", &args[0], location, source)?;
+    let prefix = expect_string("trim_prefix", &args[1], location, source)?;
+    Ok(Value::String(
+        s.strip_prefix(prefix).unwrap_or(s).to_string(),
+    ))
+}
+
+/// trim_suffix(string, suffix) -> string
+fn builtin_trim_suffix(
+    args: Vec<Value>,
+    location: &SourceLocation,
+    source: &str,
+) -> HoneResult<Value> {
+    check_arity("trim_suffix", &args, 2, location, source)?;
+    let s = expect_string("trim_suffix", &args[0], location, source)?;
+    let suffix = expect_string("trim_suffix", &args[1], location, source)?;
+    Ok(Value::String(
+        s.strip_suffix(suffix).unwrap_or(s).to_string(),
+    ))
+}
+
+/// title(string) -> string (capitalizes first character of each word)
+fn builtin_title(args: Vec<Value>, location: &SourceLocation, source: &str) -> HoneResult<Value> {
+    check_arity("title", &args, 1, location, source)?;
+    let s = expect_string("title", &args[0], location, source)?;
+    let mut out = String::with_capacity(s.len());
+    let mut new_word = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() || ch == '-' || ch == '_' {
+            out.push(ch);
+            new_word = true;
+        } else if new_word {
+            for upper in ch.to_uppercase() {
+                out.push(upper);
+            }
+            new_word = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(Value::String(out))
+}
+
+/// Collect key names from variadic string args and/or array-of-string args
+fn collect_key_list<'a>(
+    name: &str,
+    args: &'a [Value],
+    location: &SourceLocation,
+    source: &str,
+) -> HoneResult<Vec<&'a str>> {
+    let mut keys = Vec::new();
+    for arg in args {
+        match arg {
+            Value::String(s) => keys.push(s.as_str()),
+            Value::Array(arr) => {
+                for elem in arr {
+                    keys.push(expect_string(name, elem, location, source)?);
+                }
+            }
+            other => {
+                return Err(type_error(
+                    name,
+                    "string or array of strings",
+                    other.type_name(),
+                    location,
+                    source,
+                ))
+            }
+        }
+    }
+    Ok(keys)
+}
+
+/// omit(object, key1, key2, ...) or omit(object, [key1, key2]) -> object without specified keys
+fn builtin_omit(args: Vec<Value>, location: &SourceLocation, source: &str) -> HoneResult<Value> {
+    if args.is_empty() {
+        return Err(arity_error("omit", "at least 1", 0, location, source));
+    }
+    let obj = match &args[0] {
+        Value::Object(o) => o,
+        other => {
+            return Err(type_error(
+                "omit",
+                "object",
+                other.type_name(),
+                location,
+                source,
+            ))
+        }
+    };
+    let keys_to_omit = collect_key_list("omit", &args[1..], location, source)?;
+    let mut result = IndexMap::new();
+    for (k, v) in obj {
+        if !keys_to_omit.contains(&k.as_str()) {
+            result.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(Value::Object(result))
+}
+
+/// pick(object, key1, key2, ...) or pick(object, [key1, key2]) -> object containing only specified keys
+fn builtin_pick(args: Vec<Value>, location: &SourceLocation, source: &str) -> HoneResult<Value> {
+    if args.is_empty() {
+        return Err(arity_error("pick", "at least 1", 0, location, source));
+    }
+    let obj = match &args[0] {
+        Value::Object(o) => o,
+        other => {
+            return Err(type_error(
+                "pick",
+                "object",
+                other.type_name(),
+                location,
+                source,
+            ))
+        }
+    };
+    let keys_to_pick = collect_key_list("pick", &args[1..], location, source)?;
+    let mut result = IndexMap::new();
+    for key in keys_to_pick {
+        if let Some(v) = obj.get(key) {
+            result.insert(key.to_string(), v.clone());
+        }
+    }
+    Ok(Value::Object(result))
 }
 
 // Helper functions

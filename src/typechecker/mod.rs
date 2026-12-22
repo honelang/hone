@@ -11,11 +11,11 @@ use crate::errors::{HoneError, HoneResult};
 use crate::evaluator::{LocationMap, Value};
 use crate::lexer::token::SourceLocation;
 use crate::parser::ast::{
-    Expr, File, PreambleItem, SchemaDefinition, SchemaField, TypeAliasDefinition, TypeConstraint,
-    TypeExpr,
+    Expr, File, PreambleItem, SchemaDefinition, SchemaField, TypeAliasDefinition, TypeExpr,
 };
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// Extract an integer value from a constraint expression, handling unary negation.
 fn extract_int(expr: &crate::parser::ast::Expr) -> Option<i64> {
@@ -65,6 +65,8 @@ pub struct TypeChecker {
     unchecked_paths: HashSet<String>,
     /// Cache of compiled regexes for string pattern constraints
     regex_cache: HashMap<String, regex::Regex>,
+    /// Source code of imported/base files keyed by canonical path (for cross-file error spans)
+    file_sources: HashMap<PathBuf, String>,
 }
 
 /// Compiled schema for type checking
@@ -95,7 +97,40 @@ impl TypeChecker {
             source,
             unchecked_paths: HashSet::new(),
             regex_cache: HashMap::new(),
+            file_sources: HashMap::new(),
         }
+    }
+
+    /// Provide source text for imported/inherited files so cross-file LocationMap spans render safely
+    pub fn set_file_sources(&mut self, sources: HashMap<PathBuf, String>) {
+        self.file_sources = sources;
+    }
+
+    /// Resolve `(source, span)` safely for a `SourceLocation`, preventing out-of-bounds spans
+    /// when a key was defined in a `from` base file with different byte offsets.
+    fn resolve_source_and_span(
+        &self,
+        location: &SourceLocation,
+        fallback: &SourceLocation,
+    ) -> (String, miette::SourceSpan) {
+        if let Some(ref file) = location.file {
+            if let Some(src) = self.file_sources.get(file) {
+                if location.offset.saturating_add(location.length) <= src.len() {
+                    return (src.clone(), (location.offset, location.length).into());
+                }
+            }
+        }
+        if location.offset.saturating_add(location.length) <= self.source.len() {
+            return (
+                self.source.clone(),
+                (location.offset, location.length).into(),
+            );
+        }
+        let fb_len = fallback
+            .length
+            .min(self.source.len().saturating_sub(fallback.offset));
+        let fb_off = fallback.offset.min(self.source.len());
+        (self.source.clone(), (fb_off, fb_len).into())
     }
 
     /// Set paths that should skip type checking (@unchecked)
@@ -106,8 +141,13 @@ impl TypeChecker {
     /// Collect and compile schema definitions and type aliases from a file.
     /// Regex patterns are pre-compiled and cached for O(1) lookups at check time.
     pub fn collect_schemas(&mut self, file: &File) -> HoneResult<()> {
+        self.collect_schemas_from_preamble(&file.preamble)
+    }
+
+    /// Collect and compile schema definitions and type aliases from a preamble slice.
+    pub fn collect_schemas_from_preamble(&mut self, preamble: &[PreambleItem]) -> HoneResult<()> {
         // First pass: collect type aliases (they may be referenced by schemas)
-        for item in &file.preamble {
+        for item in preamble {
             if let PreambleItem::TypeAlias(alias_def) = item {
                 let resolved_type = self.compile_type_alias(alias_def)?;
                 self.cache_regex_from_type(&resolved_type);
@@ -117,7 +157,7 @@ impl TypeChecker {
         }
 
         // Second pass: collect schemas (which may reference type aliases)
-        for item in &file.preamble {
+        for item in preamble {
             if let PreambleItem::Schema(schema_def) = item {
                 let schema = self.compile_schema(schema_def)?;
                 for field in &schema.fields {
@@ -129,16 +169,27 @@ impl TypeChecker {
         Ok(())
     }
 
-    /// Pre-compile and cache any regex pattern found in a type.
+    /// Pre-compile and cache any regex patterns found recursively in a type.
     fn cache_regex_from_type(&mut self, ty: &Type) {
-        if let Type::StringConstrained(c) = ty {
-            if let Some(ref pat) = c.pattern {
-                if !self.regex_cache.contains_key(pat) {
-                    if let Ok(re) = regex::Regex::new(pat) {
-                        self.regex_cache.insert(pat.clone(), re);
+        match ty {
+            Type::StringConstrained(c) => {
+                if let Some(ref pat) = c.pattern {
+                    if !self.regex_cache.contains_key(pat) {
+                        if let Ok(re) = regex::Regex::new(pat) {
+                            self.regex_cache.insert(pat.clone(), re);
+                        }
                     }
                 }
             }
+            Type::Array(inner) | Type::Map(inner) | Type::Optional(inner) => {
+                self.cache_regex_from_type(inner);
+            }
+            Type::Union(types) => {
+                for t in types {
+                    self.cache_regex_from_type(t);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -232,6 +283,7 @@ impl TypeChecker {
                     "any" => Ok(Type::Any),
                     "object" => Ok(Type::Object(None)),
                     "array" => Ok(Type::Array(Box::new(Type::Any))),
+                    "map" => Ok(Type::Map(Box::new(Type::Any))),
                     "number" => Ok(Type::Number),
                     _ => {
                         // Schema reference
@@ -239,6 +291,7 @@ impl TypeChecker {
                     }
                 }
             }
+            TypeExpr::StringLiteral(s) => Ok(Type::StringLiteral(s.clone())),
             TypeExpr::Optional(inner) => {
                 let inner_type = self.compile_type_expr(inner)?;
                 Ok(Type::Optional(Box::new(inner_type)))
@@ -246,6 +299,10 @@ impl TypeChecker {
             TypeExpr::Array(elem) => {
                 let elem_type = self.compile_type_expr(elem)?;
                 Ok(Type::Array(Box::new(elem_type)))
+            }
+            TypeExpr::Map(val) => {
+                let val_type = self.compile_type_expr(val)?;
+                Ok(Type::Map(Box::new(val_type)))
             }
             TypeExpr::Union(types) => {
                 let compiled_types: Vec<Type> = types
@@ -275,128 +332,14 @@ impl TypeChecker {
 
     /// Compile a schema field into a Field
     fn compile_field(&self, field: &SchemaField) -> HoneResult<Field> {
-        let field_type = self.parse_type_constraint(&field.constraint)?;
-
-        // If the type is a schema reference, check if it's actually a type alias
-        let resolved_type = match &field_type {
-            Type::Schema(name) => {
-                if let Some(alias_type) = self.type_aliases.get(name) {
-                    alias_type.clone()
-                } else {
-                    field_type
-                }
-            }
-            _ => field_type,
-        };
+        let field_type = self.compile_type_expr(&field.type_expr)?;
 
         Ok(Field {
             name: field.name.clone(),
-            field_type: resolved_type,
+            field_type,
             optional: field.optional,
             default: None, // Defaults are evaluated at runtime
         })
-    }
-
-    /// Parse a type constraint into a Type
-    fn parse_type_constraint(&self, constraint: &TypeConstraint) -> HoneResult<Type> {
-        let base_type = match constraint.name.as_str() {
-            "string" => {
-                if constraint.args.is_empty() {
-                    Type::String
-                } else {
-                    let mut constraints = StringConstraints::default();
-
-                    // Detect pattern: string("^[a-z]+$") - single string arg is a regex pattern
-                    let first_is_string = matches!(constraint.args.first(), Some(Expr::String(_)));
-
-                    if first_is_string {
-                        // string("pattern") or string("pattern", min, max)
-                        if let Some(Expr::String(s_expr)) = constraint.args.first() {
-                            // Only plain string literals (no interpolation) are valid patterns
-                            if let Some(pat) = s_expr.as_literal() {
-                                if let Err(e) = regex::Regex::new(&pat) {
-                                    return Err(HoneError::TypeMismatch {
-                                        src: self.source.clone(),
-                                        span: (
-                                            constraint.location.offset,
-                                            constraint.location.length,
-                                        )
-                                            .into(),
-                                        expected: "valid regex pattern".to_string(),
-                                        found: format!("\"{}\"", pat),
-                                        help: format!("invalid regex: {}", e),
-                                    });
-                                }
-                                constraints.pattern = Some(pat);
-                            }
-                        }
-                        // Optional min/max after pattern: string("pattern", min, max)
-                        if let Some(min) = constraint.args.get(1).and_then(extract_int) {
-                            constraints.min_len = Some(min as usize);
-                        }
-                        if let Some(max) = constraint.args.get(2).and_then(extract_int) {
-                            constraints.max_len = Some(max as usize);
-                        }
-                    } else {
-                        // string(min, max) for length constraints
-                        if let Some(min) = constraint.args.first().and_then(extract_int) {
-                            constraints.min_len = Some(min as usize);
-                        }
-                        if let Some(max) = constraint.args.get(1).and_then(extract_int) {
-                            constraints.max_len = Some(max as usize);
-                        }
-                    }
-
-                    Type::StringConstrained(constraints)
-                }
-            }
-            "int" => {
-                if constraint.args.is_empty() {
-                    Type::Int
-                } else {
-                    // int(min, max) for range constraints
-                    let mut constraints = IntConstraints::default();
-                    if let Some(min) = constraint.args.first().and_then(extract_int) {
-                        constraints.min = Some(min);
-                    }
-                    if let Some(max) = constraint.args.get(1).and_then(extract_int) {
-                        constraints.max = Some(max);
-                    }
-                    Type::IntConstrained(constraints)
-                }
-            }
-            "float" => {
-                if constraint.args.is_empty() {
-                    Type::Float
-                } else {
-                    // float(min, max) for range constraints
-                    let mut constraints = FloatConstraints::default();
-                    if let Some(min) = constraint.args.first().and_then(extract_float) {
-                        constraints.min = Some(min);
-                    }
-                    if let Some(max) = constraint.args.get(1).and_then(extract_float) {
-                        constraints.max = Some(max);
-                    }
-                    Type::FloatConstrained(constraints)
-                }
-            }
-            "bool" => Type::Bool,
-            "null" => Type::Null,
-            "any" => Type::Any,
-            "array" => {
-                if constraint.args.is_empty() {
-                    Type::Array(Box::new(Type::Any))
-                } else {
-                    // For now, we don't parse nested type expressions
-                    // This would need more work for array<string> syntax
-                    Type::Array(Box::new(Type::Any))
-                }
-            }
-            "object" => Type::Object(None),
-            name => Type::Schema(name.to_string()),
-        };
-
-        Ok(base_type)
     }
 
     /// Check if a value matches the expected type
@@ -429,10 +372,10 @@ impl TypeChecker {
             // Null type
             (Value::Null, Type::Null) => Ok(()),
 
-            // Primitives
+            // Primitives (integers are accepted where floats are expected)
             (Value::Bool(_), Type::Bool) => Ok(()),
             (Value::Int(_), Type::Int) => Ok(()),
-            (Value::Float(_), Type::Float) => Ok(()),
+            (Value::Float(_), Type::Float) | (Value::Int(_), Type::Float) => Ok(()),
             (Value::String(_), Type::String) => Ok(()),
 
             // Constrained integer type
@@ -462,31 +405,12 @@ impl TypeChecker {
                 Ok(())
             }
 
-            // Constrained float type
+            // Constrained float type (accepts integers promoted to f64)
             (Value::Float(n), Type::FloatConstrained(constraints)) => {
-                if let Some(min) = constraints.min {
-                    if *n < min {
-                        return Err(HoneError::ValueOutOfRange {
-                            src: self.source.clone(),
-                            span: (location.offset, location.length).into(),
-                            expected: format!("{}", expected),
-                            value: format!("{}", n),
-                            help: format!("value {} is less than minimum {}", n, min),
-                        });
-                    }
-                }
-                if let Some(max) = constraints.max {
-                    if *n > max {
-                        return Err(HoneError::ValueOutOfRange {
-                            src: self.source.clone(),
-                            span: (location.offset, location.length).into(),
-                            expected: format!("{}", expected),
-                            value: format!("{}", n),
-                            help: format!("value {} is greater than maximum {}", n, max),
-                        });
-                    }
-                }
-                Ok(())
+                self.check_float_constraints(*n, constraints, expected, location)
+            }
+            (Value::Int(n), Type::FloatConstrained(constraints)) => {
+                self.check_float_constraints(*n as f64, constraints, expected, location)
             }
 
             // Constrained string type
@@ -586,6 +510,19 @@ impl TypeChecker {
             // Objects without schema
             (Value::Object(_), Type::Object(None)) => Ok(()),
 
+            // Typed map: object with string keys and values matching val_type
+            (Value::Object(obj), Type::Map(val_type)) => {
+                for (k, v) in obj {
+                    let entry_path = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{}.{}", path, k)
+                    };
+                    self.check_type_at_path(v, val_type, location, &entry_path)?;
+                }
+                Ok(())
+            }
+
             // Objects with schema
             (Value::Object(obj), Type::Schema(schema_name)) => {
                 self.check_schema_at_path(obj, schema_name, location, path)
@@ -631,6 +568,38 @@ impl TypeChecker {
         }
     }
 
+    fn check_float_constraints(
+        &self,
+        n: f64,
+        constraints: &FloatConstraints,
+        expected: &Type,
+        location: &SourceLocation,
+    ) -> HoneResult<()> {
+        if let Some(min) = constraints.min {
+            if n < min {
+                return Err(HoneError::ValueOutOfRange {
+                    src: self.source.clone(),
+                    span: (location.offset, location.length).into(),
+                    expected: format!("{}", expected),
+                    value: format!("{}", n),
+                    help: format!("value {} is less than minimum {}", n, min),
+                });
+            }
+        }
+        if let Some(max) = constraints.max {
+            if n > max {
+                return Err(HoneError::ValueOutOfRange {
+                    src: self.source.clone(),
+                    span: (location.offset, location.length).into(),
+                    expected: format!("{}", expected),
+                    value: format!("{}", n),
+                    help: format!("value {} is greater than maximum {}", n, max),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Check if an object matches a schema, tracking field paths for @unchecked
     fn check_schema_at_path(
         &self,
@@ -642,10 +611,17 @@ impl TypeChecker {
         // Collect all known field names across the inheritance chain
         let mut known_fields: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut is_open = false;
-        self.collect_schema_fields(schema_name, &mut known_fields, &mut is_open);
+        let mut visited_collect: HashSet<String> = HashSet::new();
+        self.collect_schema_fields(
+            schema_name,
+            &mut known_fields,
+            &mut is_open,
+            &mut visited_collect,
+        );
 
         // Validate all fields in the inheritance chain
-        self.validate_schema_fields(obj, schema_name, location, path)?;
+        let mut visited_validate: HashSet<String> = HashSet::new();
+        self.validate_schema_fields(obj, schema_name, location, path, &mut visited_validate)?;
 
         // Reject unknown fields if schema is closed (only at top level)
         if !is_open {
@@ -677,7 +653,12 @@ impl TypeChecker {
         schema_name: &str,
         location: &SourceLocation,
         path: &str,
+        visited: &mut HashSet<String>,
     ) -> HoneResult<()> {
+        if !visited.insert(schema_name.to_string()) {
+            return Ok(());
+        }
+
         let schema = self
             .schemas
             .get(schema_name)
@@ -690,7 +671,7 @@ impl TypeChecker {
 
         // Check parent schema fields first
         if let Some(ref parent_name) = schema.extends {
-            self.validate_schema_fields(obj, parent_name, location, path)?;
+            self.validate_schema_fields(obj, parent_name, location, path, visited)?;
         }
 
         // Check this schema's fields
@@ -702,6 +683,9 @@ impl TypeChecker {
             };
 
             match obj.get(&field.name) {
+                Some(Value::Null) if field.optional => {
+                    // Optional fields accept explicit null (common in YAML overrides)
+                }
                 Some(value) => {
                     self.check_type_at_path(value, &field.field_type, location, &field_path)?;
                 }
@@ -726,7 +710,11 @@ impl TypeChecker {
         schema_name: &str,
         known: &mut std::collections::HashSet<&'a str>,
         is_open: &mut bool,
+        visited: &mut HashSet<String>,
     ) {
+        if !visited.insert(schema_name.to_string()) {
+            return;
+        }
         if let Some(schema) = self.schemas.get(schema_name) {
             for field in &schema.fields {
                 known.insert(&field.name);
@@ -735,7 +723,7 @@ impl TypeChecker {
                 *is_open = true;
             }
             if let Some(ref parent) = schema.extends {
-                self.collect_schema_fields(parent, known, is_open);
+                self.collect_schema_fields(parent, known, is_open, visited);
             }
         }
     }
@@ -784,6 +772,7 @@ impl TypeChecker {
 
         // Resolve location: prefer location_map, fall back to use-statement location
         let location = location_map.get(path).unwrap_or(fallback_location);
+        let (err_src, err_span) = self.resolve_source_and_span(location, fallback_location);
 
         match (value, expected) {
             // Any matches anything
@@ -792,10 +781,10 @@ impl TypeChecker {
             // Null type
             (Value::Null, Type::Null) => {}
 
-            // Primitives
+            // Primitives (integers are accepted where floats are expected)
             (Value::Bool(_), Type::Bool) => {}
             (Value::Int(_), Type::Int) => {}
-            (Value::Float(_), Type::Float) => {}
+            (Value::Float(_), Type::Float) | (Value::Int(_), Type::Float) => {}
             (Value::String(_), Type::String) => {}
 
             // Constrained integer type
@@ -803,8 +792,8 @@ impl TypeChecker {
                 if let Some(min) = constraints.min {
                     if *n < min {
                         errors.push(HoneError::ValueOutOfRange {
-                            src: self.source.clone(),
-                            span: (location.offset, location.length).into(),
+                            src: err_src,
+                            span: err_span,
                             expected: format!("{}", expected),
                             value: format!("{}", n),
                             help: format!("value {} is less than minimum {}", n, min),
@@ -815,8 +804,8 @@ impl TypeChecker {
                 if let Some(max) = constraints.max {
                     if *n > max {
                         errors.push(HoneError::ValueOutOfRange {
-                            src: self.source.clone(),
-                            span: (location.offset, location.length).into(),
+                            src: err_src,
+                            span: err_span,
                             expected: format!("{}", expected),
                             value: format!("{}", n),
                             help: format!("value {} is greater than maximum {}", n, max),
@@ -825,13 +814,13 @@ impl TypeChecker {
                 }
             }
 
-            // Constrained float type
+            // Constrained float type (accepts integers promoted to f64)
             (Value::Float(n), Type::FloatConstrained(constraints)) => {
                 if let Some(min) = constraints.min {
                     if *n < min {
                         errors.push(HoneError::ValueOutOfRange {
-                            src: self.source.clone(),
-                            span: (location.offset, location.length).into(),
+                            src: err_src,
+                            span: err_span,
                             expected: format!("{}", expected),
                             value: format!("{}", n),
                             help: format!("value {} is less than minimum {}", n, min),
@@ -842,8 +831,34 @@ impl TypeChecker {
                 if let Some(max) = constraints.max {
                     if *n > max {
                         errors.push(HoneError::ValueOutOfRange {
-                            src: self.source.clone(),
-                            span: (location.offset, location.length).into(),
+                            src: err_src,
+                            span: err_span,
+                            expected: format!("{}", expected),
+                            value: format!("{}", n),
+                            help: format!("value {} is greater than maximum {}", n, max),
+                        });
+                    }
+                }
+            }
+            (Value::Int(n), Type::FloatConstrained(constraints)) => {
+                let nf = *n as f64;
+                if let Some(min) = constraints.min {
+                    if nf < min {
+                        errors.push(HoneError::ValueOutOfRange {
+                            src: err_src,
+                            span: err_span,
+                            expected: format!("{}", expected),
+                            value: format!("{}", n),
+                            help: format!("value {} is less than minimum {}", n, min),
+                        });
+                        return;
+                    }
+                }
+                if let Some(max) = constraints.max {
+                    if nf > max {
+                        errors.push(HoneError::ValueOutOfRange {
+                            src: err_src,
+                            span: err_span,
                             expected: format!("{}", expected),
                             value: format!("{}", n),
                             help: format!("value {} is greater than maximum {}", n, max),
@@ -858,8 +873,8 @@ impl TypeChecker {
                 if let Some(min_len) = constraints.min_len {
                     if char_count < min_len {
                         errors.push(HoneError::ValueOutOfRange {
-                            src: self.source.clone(),
-                            span: (location.offset, location.length).into(),
+                            src: err_src,
+                            span: err_span,
                             expected: format!("{}", expected),
                             value: format!("string of length {}", char_count),
                             help: format!(
@@ -873,8 +888,8 @@ impl TypeChecker {
                 if let Some(max_len) = constraints.max_len {
                     if char_count > max_len {
                         errors.push(HoneError::ValueOutOfRange {
-                            src: self.source.clone(),
-                            span: (location.offset, location.length).into(),
+                            src: err_src,
+                            span: err_span,
                             expected: format!("{}", expected),
                             value: format!("string of length {}", char_count),
                             help: format!(
@@ -895,8 +910,8 @@ impl TypeChecker {
                         Some(re) => {
                             if !re.is_match(s) {
                                 errors.push(HoneError::PatternMismatch {
-                                    src: self.source.clone(),
-                                    span: (location.offset, location.length).into(),
+                                    src: err_src,
+                                    span: err_span,
                                     pattern: pattern.clone(),
                                     value: s.clone(),
                                     help: format!(
@@ -908,8 +923,8 @@ impl TypeChecker {
                         }
                         None => {
                             errors.push(HoneError::TypeMismatch {
-                                src: self.source.clone(),
-                                span: (location.offset, location.length).into(),
+                                src: err_src,
+                                span: err_span,
                                 expected: "valid regex pattern".to_string(),
                                 found: format!("\"{}\"", pattern),
                                 help: format!("invalid regex pattern: \"{}\"", pattern),
@@ -923,8 +938,8 @@ impl TypeChecker {
             (Value::String(s), Type::StringLiteral(expected_s)) => {
                 if s != expected_s {
                     errors.push(HoneError::TypeMismatch {
-                        src: self.source.clone(),
-                        span: (location.offset, location.length).into(),
+                        src: err_src,
+                        span: err_span,
                         expected: format!("\"{}\"", expected_s),
                         found: format!("\"{}\"", s),
                         help: format!("expected literal \"{}\" but got \"{}\"", expected_s, s),
@@ -955,6 +970,25 @@ impl TypeChecker {
 
             // Objects without schema
             (Value::Object(_), Type::Object(None)) => {}
+
+            // Typed map: object with string keys and values matching val_type
+            (Value::Object(obj), Type::Map(val_type)) => {
+                for (k, v) in obj {
+                    let entry_path = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{}.{}", path, k)
+                    };
+                    self.check_type_collecting(
+                        v,
+                        val_type,
+                        fallback_location,
+                        &entry_path,
+                        location_map,
+                        errors,
+                    );
+                }
+            }
 
             // Objects with schema
             (Value::Object(obj), Type::Schema(schema_name)) => {
@@ -987,8 +1021,8 @@ impl TypeChecker {
                 }
                 // None matched
                 errors.push(HoneError::TypeMismatch {
-                    src: self.source.clone(),
-                    span: (location.offset, location.length).into(),
+                    src: err_src,
+                    span: err_span,
                     expected: format!("{}", Type::Union(types.clone())),
                     found: value.type_name().to_string(),
                     help: "value does not match any type in the union".to_string(),
@@ -1011,8 +1045,8 @@ impl TypeChecker {
             // Type mismatch
             (value, expected) => {
                 errors.push(HoneError::TypeMismatch {
-                    src: self.source.clone(),
-                    span: (location.offset, location.length).into(),
+                    src: err_src,
+                    span: err_span,
                     expected: format!("{}", expected),
                     found: value.type_name().to_string(),
                     help: if path.is_empty() {
@@ -1042,8 +1076,15 @@ impl TypeChecker {
     ) {
         let mut known_fields: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut is_open = false;
-        self.collect_schema_fields(schema_name, &mut known_fields, &mut is_open);
+        let mut visited_collect: HashSet<String> = HashSet::new();
+        self.collect_schema_fields(
+            schema_name,
+            &mut known_fields,
+            &mut is_open,
+            &mut visited_collect,
+        );
 
+        let mut visited_validate: HashSet<String> = HashSet::new();
         self.validate_schema_fields_collecting(
             obj,
             schema_name,
@@ -1051,19 +1092,29 @@ impl TypeChecker {
             path,
             location_map,
             errors,
+            &mut visited_validate,
         );
 
         // Reject unknown fields if schema is closed
         if !is_open {
-            // Resolve location for unknown field errors
-            let location = location_map.get(path).unwrap_or(fallback_location);
             for key in obj.keys() {
                 if !known_fields.contains(key.as_str()) {
+                    let key_path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{}.{}", path, key)
+                    };
+                    let location = location_map
+                        .get(&key_path)
+                        .or_else(|| location_map.get(path))
+                        .unwrap_or(fallback_location);
+                    let (err_src, err_span) =
+                        self.resolve_source_and_span(location, fallback_location);
                     let mut defined: Vec<_> = known_fields.iter().copied().collect();
                     defined.sort();
                     errors.push(HoneError::UnknownField {
-                        src: self.source.clone(),
-                        span: (location.offset, location.length).into(),
+                        src: err_src,
+                        span: err_span,
                         field: key.clone(),
                         schema: schema_name.to_string(),
                         help: format!(
@@ -1077,6 +1128,7 @@ impl TypeChecker {
     }
 
     /// Internal: mirrors `validate_schema_fields` but collects all errors.
+    #[allow(clippy::too_many_arguments)]
     fn validate_schema_fields_collecting(
         &self,
         obj: &indexmap::IndexMap<String, Value>,
@@ -1085,7 +1137,12 @@ impl TypeChecker {
         path: &str,
         location_map: &LocationMap,
         errors: &mut Vec<HoneError>,
+        visited: &mut HashSet<String>,
     ) {
+        if !visited.insert(schema_name.to_string()) {
+            return;
+        }
+
         let schema = match self.schemas.get(schema_name) {
             Some(s) => s,
             None => {
@@ -1109,6 +1166,7 @@ impl TypeChecker {
                 path,
                 location_map,
                 errors,
+                visited,
             );
         }
 
@@ -1122,6 +1180,9 @@ impl TypeChecker {
             };
 
             match obj.get(&field.name) {
+                Some(Value::Null) if field.optional => {
+                    // Optional fields accept explicit null (common in YAML overrides)
+                }
                 Some(value) => {
                     self.check_type_collecting(
                         value,

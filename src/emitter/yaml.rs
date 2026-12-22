@@ -53,66 +53,109 @@ impl YamlEmitter {
                     n.to_string()
                 }
             }
-            Value::String(s) if s.contains('\n') && !inline => self.emit_block_string(s, depth),
-            Value::String(s) => self.escape_string(s),
+            Value::String(s) if s.contains('\n') && !inline && self.can_emit_block_string(s) => {
+                self.emit_block_string(s, depth)
+            }
+            Value::String(s) => self.escape_string(s, inline),
             Value::Array(arr) => self.emit_array(arr, depth, inline),
             Value::Object(obj) => self.emit_object(obj, depth, inline),
         }
     }
 
+    /// Whether a multiline string can be losslessly represented as a YAML literal block scalar.
+    /// Strings containing disallowed control characters (\r, \0, etc.), only whitespace, or
+    /// multiple trailing newlines fall back to double-quoted escaping for exact round-tripping.
+    fn can_emit_block_string(&self, s: &str) -> bool {
+        if s.ends_with("\n\n") || s == "\n" {
+            return false;
+        }
+        // Control characters other than '\n' and '\t' cannot appear raw in YAML block scalars
+        if s.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+            return false;
+        }
+        true
+    }
+
     /// Emit a multiline string using YAML literal block style (|)
     fn emit_block_string(&self, s: &str, depth: usize) -> String {
         let indent = self.indent.repeat(depth + 1);
-        let chomp = if s.ends_with('\n') { "" } else { "-" };
-        let mut result = format!("|{}\n", chomp);
-        for line in s.split('\n') {
-            if line.is_empty() {
-                result.push('\n');
-            } else {
-                result.push_str(&indent);
-                result.push_str(line);
+        let has_trailing_nl = s.ends_with('\n');
+        let chomp = if has_trailing_nl { "" } else { "-" };
+        let body = if has_trailing_nl {
+            s.strip_suffix('\n').unwrap_or(s)
+        } else {
+            s
+        };
+
+        // If the first non-empty line starts with spaces, YAML requires an explicit
+        // indentation indicator (e.g. `|2-`) so leading spaces are preserved.
+        let needs_indent_indicator = body
+            .split('\n')
+            .find(|line| !line.is_empty())
+            .is_some_and(|first| first.starts_with(' '));
+        let indent_indicator = if needs_indent_indicator {
+            self.indent.len().to_string()
+        } else {
+            String::new()
+        };
+
+        let mut result = format!("|{}{}\n", indent_indicator, chomp);
+        for (i, line) in body.split('\n').enumerate() {
+            if i > 0 {
                 result.push('\n');
             }
-        }
-        // Remove the trailing newline we added for the last line
-        // (the chomp indicator handles whether the original had one)
-        if !s.ends_with('\n') {
-            result.pop();
+            if !line.is_empty() {
+                result.push_str(&indent);
+                result.push_str(line);
+            }
         }
         result
     }
 
-    /// Escape a string for YAML
-    fn escape_string(&self, s: &str) -> String {
+    /// Escape a string for YAML (safe for both YAML 1.1 and YAML 1.2 parsers)
+    fn escape_string(&self, s: &str, inline: bool) -> String {
+        let starts_or_ends_ws = s.chars().next().is_some_and(|c| c.is_whitespace())
+            || s.chars().last().is_some_and(|c| c.is_whitespace());
+        let has_control = s.chars().any(|c| c.is_control());
+        let has_flow_indicator = s.contains(',')
+            || s.contains('[')
+            || s.contains(']')
+            || s.contains('{')
+            || s.contains('}');
+        let starts_indicator = matches!(
+            s.chars().next(),
+            Some('@' | '`' | '|' | '>' | '!' | '*' | '&' | '{' | '}' | '[' | ']' | '%' | ',')
+        ) || s == "-"
+            || s.starts_with("- ")
+            || s == "?"
+            || s.starts_with("? ")
+            || s == "---"
+            || s == "...";
+
         // Check if we need quoting
         let needs_quotes = s.is_empty()
-            || s.starts_with(' ')
-            || s.ends_with(' ')
+            || starts_or_ends_ws
+            || has_control
             || s.contains(':')
             || s.contains('#')
-            || s.contains('\n')
             || s.contains('"')
             || s.contains('\'')
-            || s.starts_with('@')
-            || s.starts_with('`')
-            || s.starts_with('|')
-            || s.starts_with('>')
-            || s.starts_with('!')
-            || s.starts_with('*')
-            || s.starts_with('&')
-            || s.starts_with('{')
-            || s.starts_with('[')
-            || s.starts_with('%')
+            || starts_indicator
+            || (inline && has_flow_indicator)
             || self.looks_like_number(s)
             || self.looks_like_bool(s)
-            || s == "null"
-            || s == "~";
+            || self.looks_like_null(s)
+            || self.looks_like_timestamp(s);
 
         if !needs_quotes {
             return s.to_string();
         }
 
-        // Use double quotes and escape special chars
+        self.double_quote_string(s)
+    }
+
+    /// Double-quote and escape a string for YAML
+    fn double_quote_string(&self, s: &str) -> String {
         let mut result = String::with_capacity(s.len() + 2);
         result.push('"');
 
@@ -123,6 +166,10 @@ impl YamlEmitter {
                 '\n' => result.push_str("\\n"),
                 '\r' => result.push_str("\\r"),
                 '\t' => result.push_str("\\t"),
+                '\0' => result.push_str("\\0"),
+                c if c.is_control() => {
+                    result.push_str(&format!("\\u{:04x}", c as u32));
+                }
                 c => result.push(c),
             }
         }
@@ -131,17 +178,77 @@ impl YamlEmitter {
         result
     }
 
-    /// Check if a string looks like a number
+    /// Check if a string looks like a YAML 1.1/1.2 number or special float
     fn looks_like_number(&self, s: &str) -> bool {
-        s.parse::<f64>().is_ok() || s.parse::<i64>().is_ok()
+        if s.parse::<f64>().is_ok() || s.parse::<i64>().is_ok() {
+            return true;
+        }
+        let lower = s.to_lowercase();
+        // YAML special float literals
+        if matches!(
+            lower.as_str(),
+            ".inf" | "+.inf" | "-.inf" | ".nan" | "inf" | "+inf" | "-inf" | "nan"
+        ) {
+            return true;
+        }
+        // Hex / octal / binary integer literals (YAML 1.1 & 1.2)
+        let unsigned = lower.strip_prefix(['+', '-']).unwrap_or(&lower);
+        if let Some(hex) = unsigned.strip_prefix("0x") {
+            return !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit() || c == '_');
+        }
+        if let Some(oct) = unsigned.strip_prefix("0o") {
+            return !oct.is_empty() && oct.chars().all(|c| matches!(c, '0'..='7' | '_'));
+        }
+        if let Some(bin) = unsigned.strip_prefix("0b") {
+            return !bin.is_empty() && bin.chars().all(|c| matches!(c, '0' | '1' | '_'));
+        }
+        false
     }
 
-    /// Check if a string looks like a boolean
+    /// Check if a string looks like a YAML 1.1/1.2 boolean
     fn looks_like_bool(&self, s: &str) -> bool {
         matches!(
             s.to_lowercase().as_str(),
-            "true" | "false" | "yes" | "no" | "on" | "off"
+            "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n"
         )
+    }
+
+    /// Check if a string looks like YAML null
+    fn looks_like_null(&self, s: &str) -> bool {
+        matches!(s.to_lowercase().as_str(), "null" | "~")
+    }
+
+    /// Check if a string looks like a YAML 1.1 ISO-8601 date/timestamp (`YYYY-MM-DD[...]`).
+    /// YAML 1.1 parsers (PyYAML, Ruby Psych, Go yaml.v2 / Helm) parse unquoted dates as
+    /// timestamp objects rather than strings (e.g. Loki `schemaConfig.configs[].from: "2024-01-01"`).
+    fn looks_like_timestamp(&self, s: &str) -> bool {
+        let bytes = s.as_bytes();
+        // Minimum `YYYY-M-D` is 8 bytes
+        if bytes.len() < 8 {
+            return false;
+        }
+        if !bytes[0..4].iter().all(|b| b.is_ascii_digit()) || bytes[4] != b'-' {
+            return false;
+        }
+        // Month: 1 or 2 digits
+        let mut i = 5;
+        let m_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() && i - m_start < 2 {
+            i += 1;
+        }
+        if i == m_start || i >= bytes.len() || bytes[i] != b'-' {
+            return false;
+        }
+        i += 1; // skip '-'
+                // Day: 1 or 2 digits
+        let d_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() && i - d_start < 2 {
+            i += 1;
+        }
+        if i == d_start {
+            return false;
+        }
+        i == bytes.len() || matches!(bytes[i], b'T' | b't' | b' ')
     }
 
     /// Emit an array
@@ -223,7 +330,7 @@ impl YamlEmitter {
                     result.push('\n');
                     result.push_str(&self.emit_array(inner, depth + 1, false));
                 }
-                Value::String(s) if s.contains('\n') => {
+                Value::String(s) if s.contains('\n') && self.can_emit_block_string(s) => {
                     result.push(' ');
                     result.push_str(&self.emit_block_string(s, depth));
                 }
@@ -284,7 +391,7 @@ impl YamlEmitter {
                     result.push('\n');
                     result.push_str(&self.emit_array(inner, depth + 1, false));
                 }
-                Value::String(s) if s.contains('\n') => {
+                Value::String(s) if s.contains('\n') && self.can_emit_block_string(s) => {
                     result.push(' ');
                     result.push_str(&self.emit_block_string(s, depth));
                 }
@@ -300,30 +407,34 @@ impl YamlEmitter {
 
     /// Escape a key for YAML
     fn escape_key(&self, key: &str) -> String {
-        // Keys need quoting for special chars, bool-like, number-like, or null-like values
+        // Keys need quoting for special chars, flow indicators, bool-like, number-like, or null-like values
         let needs_quotes = key.is_empty()
+            || key.chars().any(|c| c.is_control() || c.is_whitespace())
             || key.contains(':')
             || key.contains('#')
-            || key.contains(' ')
-            || key.starts_with('"')
-            || key.starts_with('\'')
-            || key.starts_with('{')
-            || key.starts_with('[')
-            || key.starts_with('!')
-            || key.starts_with('&')
-            || key.starts_with('*')
-            || key.starts_with('@')
-            || key.starts_with('`')
-            || key.starts_with('|')
-            || key.starts_with('>')
-            || key.starts_with('%')
+            || key.contains(',')
+            || key.contains('[')
+            || key.contains(']')
+            || key.contains('{')
+            || key.contains('}')
+            || key.contains('"')
+            || key.contains('\'')
+            || key.contains('\\')
+            || matches!(
+                key.chars().next(),
+                Some('!' | '&' | '*' | '@' | '`' | '|' | '>' | '%' | '?')
+            )
+            || key == "-"
+            || key.starts_with("- ")
+            || key == "---"
+            || key == "..."
             || self.looks_like_number(key)
             || self.looks_like_bool(key)
-            || key == "null"
-            || key == "~";
+            || self.looks_like_null(key)
+            || self.looks_like_timestamp(key);
 
         if needs_quotes {
-            format!("\"{}\"", key.replace('"', "\\\""))
+            self.double_quote_string(key)
         } else {
             key.to_string()
         }

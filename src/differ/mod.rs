@@ -193,15 +193,35 @@ pub fn compile_at_ref(
     file_path: &std::path::Path,
     git_ref: &str,
 ) -> Result<Value, crate::errors::HoneError> {
+    let parent_dir = file_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
     let file_name = file_path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| crate::errors::HoneError::io_error("invalid file path"))?;
 
+    // Resolve repo-relative prefix so `git show` works for files in subdirectories
+    let prefix_output = std::process::Command::new("git")
+        .args(["rev-parse", "--show-prefix"])
+        .current_dir(parent_dir)
+        .output()
+        .map_err(|e| crate::errors::HoneError::io_error(format!("failed to run git: {}", e)))?;
+
+    let prefix = if prefix_output.status.success() {
+        String::from_utf8_lossy(&prefix_output.stdout)
+            .trim()
+            .to_string()
+    } else {
+        String::new()
+    };
+    let git_path = format!("{}{}", prefix, file_name);
+
     // Get the file content at the given git ref
     let output = std::process::Command::new("git")
-        .args(["show", &format!("{}:{}", git_ref, file_name)])
-        .current_dir(file_path.parent().unwrap_or(std::path::Path::new(".")))
+        .args(["show", &format!("{}:{}", git_ref, git_path)])
+        .current_dir(parent_dir)
         .output()
         .map_err(|e| crate::errors::HoneError::io_error(format!("failed to run git: {}", e)))?;
 
@@ -210,17 +230,16 @@ pub fn compile_at_ref(
         return Err(crate::errors::HoneError::io_error(format!(
             "git show failed for {}:{}: {}",
             git_ref,
-            file_name,
+            git_path,
             stderr.trim()
         )));
     }
 
     let source = String::from_utf8_lossy(&output.stdout).to_string();
 
-    // Compile the source
-    let base_dir = file_path.parent().unwrap_or(std::path::Path::new("."));
-    let mut compiler = crate::compiler::Compiler::new(base_dir);
-    compiler.compile_source(&source)
+    // Compile the historical source with full import/from resolution relative to file_path
+    let mut compiler = crate::compiler::Compiler::new(parent_dir);
+    compiler.compile_file_with_override(file_path, &source)
 }
 
 /// Annotate diff entries with git blame information
@@ -353,10 +372,11 @@ pub fn format_diff_text(entries: &[DiffEntry]) -> String {
     output
 }
 
-/// Format diff entries as JSON
+/// Format diff entries as JSON (properly escaping all strings via serde_json)
 pub fn format_diff_json(entries: &[DiffEntry]) -> String {
     let mut parts = Vec::new();
     for entry in entries {
+        let path_json = json_escape(&entry.path);
         let (op, detail) = match &entry.kind {
             DiffKind::Added(val) => ("added", format!("\"value\": {}", value_to_json(val))),
             DiffKind::Removed(val) => ("removed", format!("\"value\": {}", value_to_json(val))),
@@ -371,19 +391,23 @@ pub fn format_diff_json(entries: &[DiffEntry]) -> String {
             DiffKind::Moved { from, to, value } => (
                 "moved",
                 format!(
-                    "\"from\": \"{}\", \"to\": \"{}\", \"value\": {}",
-                    from,
-                    to,
+                    "\"from\": {}, \"to\": {}, \"value\": {}",
+                    json_escape(from),
+                    json_escape(to),
                     value_to_json(value)
                 ),
             ),
         };
         parts.push(format!(
-            "  {{\"path\": \"{}\", \"op\": \"{}\", {}}}",
-            entry.path, op, detail
+            "  {{\"path\": {}, \"op\": \"{}\", {}}}",
+            path_json, op, detail
         ));
     }
     format!("[\n{}\n]", parts.join(",\n"))
+}
+
+fn json_escape(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| format!("\"{}\"", s))
 }
 
 /// Format a Value as a short display string
@@ -399,14 +423,20 @@ fn format_value_short(val: &Value) -> String {
     }
 }
 
-/// Convert a Value to a JSON string (simple, for diff output)
+/// Convert a Value to a JSON string (using serde_json for full RFC 8259 string escaping)
 fn value_to_json(val: &Value) -> String {
     match val {
         Value::Null => "null".to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Int(n) => n.to_string(),
-        Value::Float(f) => format!("{}", f),
-        Value::String(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
+        Value::Float(f) => {
+            if f.is_finite() {
+                format!("{}", f)
+            } else {
+                "null".to_string()
+            }
+        }
+        Value::String(s) => json_escape(s),
         Value::Array(a) => {
             let items: Vec<String> = a.iter().map(value_to_json).collect();
             format!("[{}]", items.join(", "))
@@ -414,7 +444,7 @@ fn value_to_json(val: &Value) -> String {
         Value::Object(o) => {
             let items: Vec<String> = o
                 .iter()
-                .map(|(k, v)| format!("\"{}\": {}", k, value_to_json(v)))
+                .map(|(k, v)| format!("{}: {}", json_escape(k), value_to_json(v)))
                 .collect();
             format!("{{{}}}", items.join(", "))
         }

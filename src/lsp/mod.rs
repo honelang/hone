@@ -12,6 +12,7 @@ use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
 use crate::errors::HoneError;
+use crate::lexer::token::TokenKind;
 use crate::lexer::Lexer;
 use crate::parser::ast::{BodyItem, File, PreambleItem};
 use crate::parser::Parser;
@@ -110,7 +111,7 @@ impl HoneLanguageServer {
         };
 
         // Parse the tokens
-        let mut parser = Parser::new(tokens, content, path);
+        let mut parser = Parser::new(tokens, content, path.clone());
         let ast = match parser.parse() {
             Ok(ast) => ast,
             Err(e) => {
@@ -119,7 +120,59 @@ impl HoneLanguageServer {
             }
         };
 
-        // Background evaluation: run evaluator to catch runtime errors
+        // Check if this document references external files via `from` or `import`
+        let has_external_deps = ast
+            .preamble
+            .iter()
+            .any(|p| matches!(p, PreambleItem::From(_) | PreambleItem::Import(_)))
+            || ast.documents.iter().any(|d| {
+                d.preamble
+                    .iter()
+                    .any(|p| matches!(p, PreambleItem::From(_) | PreambleItem::Import(_)))
+            });
+
+        if has_external_deps {
+            if let Some(ref file_path) = path {
+                let base_dir = file_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(std::path::Path::new("."));
+                let mut compiler = crate::compiler::Compiler::new(base_dir);
+                match compiler.compile_file_with_override(file_path, content) {
+                    Ok(_) => {
+                        for w in compiler.warnings() {
+                            let line = w.line.saturating_sub(1) as u32;
+                            let col = w.column.saturating_sub(1) as u32;
+                            diagnostics.push(Diagnostic {
+                                range: Range {
+                                    start: Position::new(line, col),
+                                    end: Position::new(line, col),
+                                },
+                                severity: Some(DiagnosticSeverity::WARNING),
+                                source: Some("hone".to_string()),
+                                message: w.message.clone(),
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    Err(HoneError::SchemaValidationErrors { errors, .. }) => {
+                        for e in errors {
+                            diagnostics.push(error_to_diagnostic(&e, content));
+                        }
+                    }
+                    Err(e) => {
+                        diagnostics.push(error_to_diagnostic(&e, content));
+                    }
+                }
+
+                if let Some(mut doc) = self.documents.get_mut(uri) {
+                    doc.ast = Some(ast);
+                }
+                return diagnostics;
+            }
+        }
+
+        // Background evaluation for standalone files: run evaluator to catch runtime errors
         let mut evaluator = crate::evaluator::Evaluator::new(content);
         match evaluator.evaluate(&ast) {
             Ok(value) => {
@@ -327,6 +380,67 @@ impl HoneLanguageServer {
                 "Extract a sub-array or substring",
                 "slice($1, $2, $3)",
             ),
+            (
+                "dig",
+                "Safely traverse nested object/array path with fallback",
+                "dig($1, \"$2\", $3)",
+            ),
+            (
+                "coalesce",
+                "Return first non-null, non-empty argument",
+                "coalesce($1, $2)",
+            ),
+            (
+                "parse_bool",
+                "Parse boolean strings (true/false/yes/no/1/0)",
+                "parse_bool($1)",
+            ),
+            (
+                "deep_merge",
+                "Recursively deep-merge two or more objects",
+                "deep_merge($1, $2)",
+            ),
+            (
+                "from_yaml",
+                "Parse YAML string into a Hone value",
+                "from_yaml($1)",
+            ),
+            (
+                "to_yaml",
+                "Serialize a Hone value to YAML string",
+                "to_yaml($1)",
+            ),
+            (
+                "regex_match",
+                "Test whether string matches a regex pattern",
+                "regex_match($1, $2)",
+            ),
+            (
+                "regex_replace",
+                "Replace regex matches in a string",
+                "regex_replace($1, $2, $3)",
+            ),
+            (
+                "trim_prefix",
+                "Remove leading prefix if present",
+                "trim_prefix($1, $2)",
+            ),
+            (
+                "trim_suffix",
+                "Remove trailing suffix if present",
+                "trim_suffix($1, $2)",
+            ),
+            ("title", "Convert string to title case", "title($1)"),
+            (
+                "omit",
+                "Return object without specified keys",
+                "omit($1, [$2])",
+            ),
+            (
+                "pick",
+                "Return object with only specified keys",
+                "pick($1, [$2])",
+            ),
         ];
 
         for (name, detail, snippet) in builtins {
@@ -480,6 +594,19 @@ impl HoneLanguageServer {
             ("clamp", "**clamp**(value, min, max) -> number\n\nClamps a number between min and max (inclusive).\n\n```hone\nclamp(15, 0, 10)  // 10\nclamp(-5, 0, 10)  // 0\n```"),
             ("reverse", "**reverse**(value) -> array | string\n\nReverses an array or string.\n\n```hone\nreverse([1, 2, 3])  // [3, 2, 1]\nreverse(\"hello\")  // \"olleh\"\n```"),
             ("slice", "**slice**(value, start, end?) -> array | string\n\nExtracts a sub-array or substring. Supports negative indices.\n\n```hone\nslice([1, 2, 3, 4], 1, 3)  // [2, 3]\nslice(\"hello\", -3)  // \"llo\"\n```"),
+            ("dig", "**dig**(object, path..., default) -> value\n\nSafely traverses nested objects/arrays and returns `default` if any key is missing or null.\n\n```hone\ndig(cfg, \"a\", \"b\", \"fallback\")\ndig(cfg, \"a.b\", \"fallback\")\n```"),
+            ("coalesce", "**coalesce**(values...) -> value\n\nReturns the first non-null, non-empty-string argument (or `null` if none).\n\n```hone\ncoalesce(null, \"\", \"fallback\")  // \"fallback\"\n```"),
+            ("parse_bool", "**parse_bool**(value) -> bool\n\nParses boolean values and strings (`\"true\"`/`\"false\"`, `\"yes\"`/`\"no\"`, `\"1\"`/`\"0\"`, `\"on\"`/`\"off\"`).\n\n```hone\nparse_bool(\"false\")  // false\nparse_bool(\"true\")   // true\n```"),
+            ("deep_merge", "**deep_merge**(objects...) -> object\n\nRecursively deep-merges objects (right wins on leaf conflicts).\n\n```hone\ndeep_merge({ a: { x: 1 } }, { a: { y: 2 } })  // { a: { x: 1, y: 2 } }\n```"),
+            ("from_yaml", "**from_yaml**(string) -> value\n\nParses a YAML string into a Hone value.\n\n```hone\nfrom_yaml(\"a: 1\\nb: two\")\n```"),
+            ("to_yaml", "**to_yaml**(value) -> string\n\nSerializes a Hone value into a YAML string.\n\n```hone\nto_yaml({ a: 1 })\n```"),
+            ("regex_match", "**regex_match**(pattern, string) -> bool\n\nReturns `true` if `string` matches the regex `pattern`.\n\n```hone\nregex_match(\"^[0-9]+$\", \"123\")  // true\n```"),
+            ("regex_replace", "**regex_replace**(string, pattern, replacement) -> string\n\nReplaces all regex matches in `string` with `replacement`.\n\n```hone\nregex_replace(\"a1b2\", \"[0-9]\", \"X\")  // \"aXbX\"\n```"),
+            ("trim_prefix", "**trim_prefix**(string, prefix) -> string\n\nStrips `prefix` from the start of `string` if present.\n\n```hone\ntrim_prefix(\"https://host\", \"https://\")  // \"host\"\n```"),
+            ("trim_suffix", "**trim_suffix**(string, suffix) -> string\n\nStrips `suffix` from the end of `string` if present.\n\n```hone\ntrim_suffix(\"host/\", \"/\")  // \"host\"\n```"),
+            ("title", "**title**(string) -> string\n\nCapitalizes the first character of each word.\n\n```hone\ntitle(\"hello world\")  // \"Hello World\"\n```"),
+            ("omit", "**omit**(object, keys) -> object\n\nReturns a copy of `object` with the specified keys removed.\n\n```hone\nomit({ a: 1, b: 2 }, [\"b\"])  // { a: 1 }\n```"),
+            ("pick", "**pick**(object, keys) -> object\n\nReturns a new object containing only the specified keys.\n\n```hone\npick({ a: 1, b: 2, c: 3 }, [\"a\", \"c\"])  // { a: 1, c: 3 }\n```"),
         ];
 
         for (name, doc) in builtin_docs {
@@ -535,7 +662,7 @@ impl HoneLanguageServer {
                             info.push_str(&format!(
                                 "| {} | {} | {} |\n",
                                 field.name,
-                                field.constraint.name,
+                                field.type_expr.display_short(),
                                 if field.optional {
                                     "optional"
                                 } else {
@@ -570,7 +697,9 @@ impl HoneLanguageServer {
                                         let req = if field.optional { "?" } else { "" };
                                         info.push_str(&format!(
                                             "- `{}{}`: {}\n",
-                                            field.name, req, field.constraint.name
+                                            field.name,
+                                            req,
+                                            field.type_expr.display_short()
                                         ));
                                     }
                                     return Some(Hover {
@@ -717,48 +846,12 @@ impl HoneLanguageServer {
             return locations;
         }
 
-        // Search through all lines for references to this word
-        for (line_num, line_content) in content.lines().enumerate() {
-            let mut search_start = 0;
-            while let Some(pos) = line_content[search_start..].find(&word) {
-                let actual_pos = search_start + pos;
-
-                // Check that this is a word boundary (not part of a larger identifier)
-                let before_ok = actual_pos == 0
-                    || !is_word_char(line_content.chars().nth(actual_pos - 1).unwrap_or(' '));
-                let after_ok = actual_pos + word.len() >= line_content.len()
-                    || !is_word_char(
-                        line_content
-                            .chars()
-                            .nth(actual_pos + word.len())
-                            .unwrap_or(' '),
-                    );
-
-                if before_ok && after_ok {
-                    // Check if this is the declaration line
-                    let is_declaration = line_content.contains(&format!("let {} =", word))
-                        || line_content.contains(&format!("let {}=", word))
-                        || line_content.trim().starts_with(&format!("let {}", word));
-
-                    if include_declaration || !is_declaration {
-                        locations.push(Location {
-                            uri: uri.clone(),
-                            range: Range {
-                                start: Position {
-                                    line: line_num as u32,
-                                    character: actual_pos as u32,
-                                },
-                                end: Position {
-                                    line: line_num as u32,
-                                    character: (actual_pos + word.len()) as u32,
-                                },
-                            },
-                        });
-                    }
-                }
-
-                search_start = actual_pos + word.len();
-            }
+        // Use Lexer tokens so comments and string literals are never matched or renamed
+        for range in find_identifier_occurrences(&content, &word, include_declaration) {
+            locations.push(Location {
+                uri: uri.clone(),
+                range,
+            });
         }
 
         locations
@@ -1180,13 +1273,53 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Format a type constraint for display in completions
-fn format_type_constraint(constraint: &crate::parser::ast::TypeConstraint) -> String {
-    if constraint.args.is_empty() {
-        constraint.name.clone()
-    } else {
-        format!("{}(...)", constraint.name)
+/// Find all identifier token occurrences matching `word`, skipping comments and string literals.
+/// String interpolations (`${word}`) are tokenized as `Ident` tokens and are included.
+pub(crate) fn find_identifier_occurrences(
+    content: &str,
+    word: &str,
+    include_declaration: bool,
+) -> Vec<Range> {
+    let mut ranges = Vec::new();
+    let mut lexer = Lexer::new(content, None);
+    let tokens = match lexer.tokenize() {
+        Ok(t) => t,
+        Err(_) => return ranges,
+    };
+
+    let mut prev_significant: Option<&TokenKind> = None;
+    for token in &tokens {
+        if matches!(token.kind, TokenKind::Newline) {
+            continue;
+        }
+        if let TokenKind::Ident(ref name) = token.kind {
+            if name == word {
+                let is_declaration = matches!(
+                    prev_significant,
+                    Some(TokenKind::Let | TokenKind::Fn | TokenKind::Secret)
+                );
+                if include_declaration || !is_declaration {
+                    let (start_line, start_col) =
+                        offset_to_position(content, token.location.offset);
+                    let (end_line, end_col) =
+                        offset_to_position(content, token.location.offset + token.location.length);
+                    ranges.push(Range {
+                        start: Position {
+                            line: start_line as u32,
+                            character: start_col as u32,
+                        },
+                        end: Position {
+                            line: end_line as u32,
+                            character: end_col as u32,
+                        },
+                    });
+                }
+            }
+        }
+        prev_significant = Some(&token.kind);
     }
+
+    ranges
 }
 
 /// Add schema-aware field completions based on `use` statements
@@ -1325,7 +1458,7 @@ fn add_fields_from_schema(
             continue;
         }
 
-        let type_str = format_type_constraint(&field.constraint);
+        let type_str = field.type_expr.display_short();
         let required = if field.optional {
             "optional"
         } else {
@@ -1649,5 +1782,22 @@ use Config
             name_item.insert_text_format,
             Some(InsertTextFormat::SNIPPET)
         );
+    }
+
+    #[test]
+    fn test_find_identifier_occurrences_skips_comments_and_strings() {
+        let source = r#"
+# port is mentioned in a comment
+let port = 8080
+label: "port is inside a string literal"
+addr: "localhost:${port}"
+server_port: port
+"#;
+        let all = find_identifier_occurrences(source, "port", true);
+        // Should match: `let port`, `${port}`, and `server_port: port` (NOT comment or literal string!)
+        assert_eq!(all.len(), 3, "got ranges: {:?}", all);
+
+        let refs_only = find_identifier_occurrences(source, "port", false);
+        assert_eq!(refs_only.len(), 2, "got ranges: {:?}", refs_only);
     }
 }

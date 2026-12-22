@@ -210,6 +210,53 @@ impl ScopeStack {
 
         names
     }
+
+    /// Number of scopes currently on the stack
+    pub fn len(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// Whether the stack has no scopes (always false after construction)
+    pub fn is_empty(&self) -> bool {
+        self.scopes.is_empty()
+    }
+
+    /// Snapshot all variables and imports flattened from bottom to top (innermost wins)
+    pub fn snapshot_flat(&self) -> (HashMap<String, Value>, HashMap<String, Value>) {
+        let mut vars = HashMap::new();
+        let mut imports = HashMap::new();
+        for scope in &self.scopes {
+            for (k, v) in &scope.bindings {
+                vars.insert(k.clone(), v.clone());
+            }
+            for (k, v) in &scope.imports {
+                imports.insert(k.clone(), v.clone());
+            }
+        }
+        (vars, imports)
+    }
+
+    /// Construct a fresh ScopeStack seeded from captured bindings and imports
+    pub fn from_captured(vars: &HashMap<String, Value>, imports: &HashMap<String, Value>) -> Self {
+        let mut scope = Scope::new();
+        for (k, v) in vars {
+            scope.define(k.clone(), v.clone());
+        }
+        for (k, v) in imports {
+            scope.add_import(k.clone(), v.clone());
+        }
+        Self {
+            scopes: vec![scope],
+        }
+    }
+
+    /// Clone only the bottom `count` scopes (for lexical scoping of preamble functions)
+    pub fn prefix_clone(&self, count: usize) -> Self {
+        let take = count.min(self.scopes.len()).max(1);
+        Self {
+            scopes: self.scopes[..take].to_vec(),
+        }
+    }
 }
 
 #[cfg(test)]

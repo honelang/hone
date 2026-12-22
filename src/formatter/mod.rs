@@ -8,6 +8,7 @@
 //! - Idempotent (formatting twice produces the same result)
 
 use crate::errors::HoneResult;
+use crate::lexer::token::TokenKind;
 use crate::lexer::{Comment, Lexer};
 use crate::parser::ast::*;
 use crate::parser::Parser;
@@ -268,14 +269,18 @@ impl Formatter {
                 for field in &schema.fields {
                     self.emit_comments_before(field.location.line);
                     self.write_indent();
-                    self.output.push_str(&field.name);
+                    self.format_ident_or_quoted(&field.name);
                     if field.optional {
                         self.output.push('?');
                     }
                     self.output.push_str(": ");
-                    self.format_type_constraint(&field.constraint);
+                    self.format_type_expr(&field.type_expr);
                     self.emit_inline_comment(field.location.line);
                     self.output.push('\n');
+                }
+                if schema.open {
+                    self.write_indent();
+                    self.output.push_str("...\n");
                 }
                 self.indent -= 1;
                 self.write_indent();
@@ -293,6 +298,10 @@ impl Formatter {
             PreambleItem::Use(use_stmt) => {
                 self.write_indent();
                 self.output.push_str("use ");
+                if let Some(ref alias) = use_stmt.alias {
+                    self.output.push_str(alias);
+                    self.output.push('.');
+                }
                 self.output.push_str(&use_stmt.schema_name);
                 self.emit_inline_comment(use_stmt.location.line);
                 self.output.push('\n');
@@ -386,6 +395,9 @@ impl Formatter {
                 }
                 self.output.push_str(") {\n");
                 self.indent += 1;
+                if !fn_def.prelude.is_empty() {
+                    self.format_body_items(&fn_def.prelude);
+                }
                 self.write_indent();
                 self.format_expr(&fn_def.body);
                 self.output.push('\n');
@@ -425,8 +437,18 @@ impl Formatter {
                     self.output.push(')');
                 }
             }
+            TypeExpr::StringLiteral(s) => {
+                self.output.push('"');
+                self.output.push_str(&escape_string(s));
+                self.output.push('"');
+            }
             TypeExpr::Array(inner) => {
                 self.output.push_str("array<");
+                self.format_type_expr(inner);
+                self.output.push('>');
+            }
+            TypeExpr::Map(inner) => {
+                self.output.push_str("map<");
                 self.format_type_expr(inner);
                 self.output.push('>');
             }
@@ -483,7 +505,7 @@ impl Formatter {
             }
             BodyItem::Block(block) => {
                 self.write_indent();
-                self.output.push_str(&block.name);
+                self.format_ident_or_quoted(&block.name);
                 self.output.push_str(" {\n");
                 self.indent += 1;
                 self.format_body_items(&block.items);
@@ -528,6 +550,16 @@ impl Formatter {
                 self.emit_inline_comment(spread.location.line);
                 self.output.push('\n');
             }
+        }
+    }
+
+    fn format_ident_or_quoted(&mut self, name: &str) {
+        if is_valid_bare_ident(name) {
+            self.output.push_str(name);
+        } else {
+            self.output.push('"');
+            self.output.push_str(&escape_string(name));
+            self.output.push('"');
         }
     }
 
@@ -637,6 +669,11 @@ impl Formatter {
                 self.output.push('[');
                 self.format_expr(&idx.index);
                 self.output.push(']');
+            }
+            Expr::FieldAccess(fa) => {
+                self.format_expr(&fa.base);
+                self.output.push_str(if fa.optional { "?." } else { "." });
+                self.output.push_str(&fa.field);
             }
             Expr::Conditional(cond) => {
                 self.format_expr(&cond.condition);
@@ -802,11 +839,25 @@ impl Formatter {
     fn format_when_inline(&mut self, when: &WhenBlock) {
         self.output.push_str("when ");
         self.format_expr(&when.condition);
-        self.output.push_str(" { ");
-        for item in &when.body {
-            self.format_body_item_inline(item);
+        if when.body.len() <= 1
+            && when
+                .body
+                .iter()
+                .all(|i| matches!(i, BodyItem::KeyValue(_) | BodyItem::Spread(_)))
+        {
+            self.output.push_str(" { ");
+            for item in &when.body {
+                self.format_body_item_inline(item);
+            }
+            self.output.push_str(" }");
+        } else {
+            self.output.push_str(" {\n");
+            self.indent += 1;
+            self.format_body_items(&when.body);
+            self.indent -= 1;
+            self.write_indent();
+            self.output.push('}');
         }
-        self.output.push_str(" }");
         if let Some(ref else_branch) = when.else_branch {
             match else_branch {
                 ElseBranch::ElseWhen(else_when) => {
@@ -814,11 +865,24 @@ impl Formatter {
                     self.format_when_inline(else_when);
                 }
                 ElseBranch::Else(else_body, _) => {
-                    self.output.push_str(" else { ");
-                    for item in else_body {
-                        self.format_body_item_inline(item);
+                    if else_body.len() <= 1
+                        && else_body
+                            .iter()
+                            .all(|i| matches!(i, BodyItem::KeyValue(_) | BodyItem::Spread(_)))
+                    {
+                        self.output.push_str(" else { ");
+                        for item in else_body {
+                            self.format_body_item_inline(item);
+                        }
+                        self.output.push_str(" }");
+                    } else {
+                        self.output.push_str(" else {\n");
+                        self.indent += 1;
+                        self.format_body_items(else_body);
+                        self.indent -= 1;
+                        self.write_indent();
+                        self.output.push('}');
                     }
-                    self.output.push_str(" }");
                 }
             }
         }
@@ -838,6 +902,10 @@ impl Formatter {
         }
         self.output.push_str(" in ");
         self.format_expr(&for_loop.iterable);
+        if let Some(ref filter) = for_loop.filter {
+            self.output.push_str(" when ");
+            self.format_expr(filter);
+        }
         self.output.push(' ');
 
         match &for_loop.body {
@@ -847,15 +915,10 @@ impl Formatter {
                 self.output.push_str(" }");
             }
             ForBody::Object(items) => {
-                // Check if all items are simple key-values
-                if items.len() <= 2 && items.iter().all(|i| matches!(i, BodyItem::KeyValue(_))) {
+                // Hone body items are newline-separated (not comma-separated)
+                if items.len() == 1 && matches!(items[0], BodyItem::KeyValue(_)) {
                     self.output.push_str("{ ");
-                    for (i, item) in items.iter().enumerate() {
-                        if i > 0 {
-                            self.output.push_str(", ");
-                        }
-                        self.format_body_item_inline(item);
-                    }
+                    self.format_body_item_inline(&items[0]);
                     self.output.push_str(" }");
                 } else {
                     self.output.push_str("{\n");
@@ -935,10 +998,25 @@ impl Formatter {
     }
 }
 
-/// Escape a string for output in double quotes
+/// Return true if `name` can be emitted as an unquoted bare identifier in Hone.
+fn is_valid_bare_ident(name: &str) -> bool {
+    if name.is_empty() || TokenKind::keyword_from_str(name).is_some() {
+        return false;
+    }
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Escape a string for output in double quotes (also escaping `${` so literal strings
+/// like `'${HOME}'` stay literal after formatting).
 fn escape_string(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
-    for ch in s.chars() {
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
         match ch {
             '"' => result.push_str("\\\""),
             '\\' => result.push_str("\\\\"),
@@ -946,6 +1024,7 @@ fn escape_string(s: &str) -> String {
             '\r' => result.push_str("\\r"),
             '\t' => result.push_str("\\t"),
             '\0' => result.push_str("\\0"),
+            '$' if chars.get(i + 1) == Some(&'{') => result.push_str("\\$"),
             c => result.push(c),
         }
     }

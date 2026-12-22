@@ -26,6 +26,30 @@ impl CacheKey {
         format: &str,
         hone_version: &str,
     ) -> Self {
+        Self::compute_full(
+            source_hashes,
+            variants,
+            args_hash,
+            format,
+            hone_version,
+            "placeholder",
+            false,
+            false,
+        )
+    }
+
+    /// Compute a cache key including compilation mode flags (secrets, policies, strict)
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_full(
+        source_hashes: &[String],
+        variants: &HashMap<String, String>,
+        args_hash: Option<&str>,
+        format: &str,
+        hone_version: &str,
+        secrets_mode: &str,
+        ignore_policy: bool,
+        strict: bool,
+    ) -> Self {
         let mut hasher = Sha256::new();
 
         // Hash source content (includes all imports in order)
@@ -55,6 +79,17 @@ impl CacheKey {
         // Hash format
         hasher.update(b"format:");
         hasher.update(format.as_bytes());
+        hasher.update(b"\x00");
+
+        // Hash mode flags
+        hasher.update(b"secrets_mode:");
+        hasher.update(secrets_mode.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(b"ignore_policy:");
+        hasher.update(if ignore_policy { b"1" } else { b"0" });
+        hasher.update(b"\x00");
+        hasher.update(b"strict:");
+        hasher.update(if strict { b"1" } else { b"0" });
         hasher.update(b"\x00");
 
         // Hash compiler version
@@ -117,6 +152,12 @@ impl BuildCache {
 
         std::fs::write(&tmp_path, &content)
             .map_err(|e| HoneError::io_error(format!("failed to write cache entry: {}", e)))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
 
         std::fs::rename(&tmp_path, &path)
             .map_err(|e| HoneError::io_error(format!("failed to rename cache entry: {}", e)))?;
@@ -219,11 +260,24 @@ pub struct CachedResult {
     pub timestamp: u64,
     /// Hone version that produced this cache entry
     pub hone_version: String,
+    /// Formatted warnings produced during compilation
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 impl CachedResult {
     /// Create a new cache result
     pub fn new(output: String, format: &str, source_path: Option<&str>) -> Self {
+        Self::with_warnings(output, format, source_path, Vec::new())
+    }
+
+    /// Create a new cache result with warning messages
+    pub fn with_warnings(
+        output: String,
+        format: &str,
+        source_path: Option<&str>,
+        warnings: Vec<String>,
+    ) -> Self {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -235,6 +289,7 @@ impl CachedResult {
             source_path: source_path.map(|s| s.to_string()),
             timestamp,
             hone_version: env!("CARGO_PKG_VERSION").to_string(),
+            warnings,
         }
     }
 }

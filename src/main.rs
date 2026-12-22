@@ -449,8 +449,15 @@ fn cmd_compile(
             .to_path_buf()
     };
 
-    // Try cache for non-stdin, non-env builds
-    let use_cache = !no_cache && !is_stdin && !allow_env;
+    // Build CLI args upfront (needed both for accurate --set-file content hashing and compilation)
+    let built_args = if has_args(&set, &set_file, &set_string) {
+        Some(hone::build_args_object(&set, &set_file, &set_string)?)
+    } else {
+        None
+    };
+
+    // Try cache for non-stdin, non-env builds (never cache env-resolved secrets)
+    let use_cache = !no_cache && !is_stdin && !allow_env && secrets_mode != "env";
     let cache = if use_cache {
         hone::cache::BuildCache::new()
     } else {
@@ -513,18 +520,19 @@ fn cmd_compile(
         if !source_hashes.is_empty() {
             let variant_map: std::collections::HashMap<String, String> =
                 variants.iter().cloned().collect();
-            let args_hash = if has_args(&set, &set_file, &set_string) {
-                let args_str = format!("{:?}{:?}{:?}", set, set_file, set_string);
-                Some(hone::cache::CacheKey::hash_string(&args_str))
-            } else {
-                None
-            };
-            Some(hone::cache::CacheKey::compute(
+            let args_hash = built_args.as_ref().map(|args_val| {
+                let serialized = hone::emit(args_val, hone::OutputFormat::Json).unwrap_or_default();
+                hone::cache::CacheKey::hash_string(&serialized)
+            });
+            Some(hone::cache::CacheKey::compute_full(
                 &source_hashes,
                 &variant_map,
                 args_hash.as_deref(),
                 format_str,
                 env!("CARGO_PKG_VERSION"),
+                &secrets_mode,
+                ignore_policy,
+                strict,
             ))
         } else {
             None
@@ -536,6 +544,22 @@ fn cmd_compile(
     // Check cache
     if let (Some(ref cache), Some(ref key)) = (&cache, &cache_key) {
         if let Some(cached) = cache.get(key) {
+            if !cached.warnings.is_empty() {
+                if strict {
+                    for w in &cached.warnings {
+                        eprintln!("{}", w);
+                    }
+                    return Err(hone::HoneError::compilation_error(format!(
+                        "{} warning(s) treated as errors (--strict)",
+                        cached.warnings.len()
+                    )));
+                }
+                if !quiet {
+                    for w in &cached.warnings {
+                        eprintln!("{}", w);
+                    }
+                }
+            }
             if dry_run || output.is_none() {
                 println!("{}", cached.output);
             } else if let Some(out_path) = output.as_ref() {
@@ -559,79 +583,83 @@ fn cmd_compile(
         let variant_map: std::collections::HashMap<String, String> = variants.into_iter().collect();
         compiler.set_variants(variant_map);
     }
-    if has_args(&set, &set_file, &set_string) {
-        let args = hone::build_args_object(&set, &set_file, &set_string)?;
+    if let Some(args) = built_args {
         compiler.set_args(args);
     }
 
-    let value = if is_stdin {
+    let documents = if is_stdin {
         use std::io::Read;
         let mut source = String::new();
         std::io::stdin()
             .read_to_string(&mut source)
             .map_err(|e| hone::HoneError::io_error(format!("failed to read stdin: {}", e)))?;
-        compiler.compile_source(&source)?
+        compiler.compile_source_multi(&source)?
     } else {
         let canonical = file.canonicalize().map_err(|e| {
             hone::HoneError::io_error(format!("failed to resolve path {}: {}", file.display(), e))
         })?;
-        compiler.compile(&canonical)?
+        compiler.compile_multi(&canonical)?
     };
 
     // Handle warnings
-    let warnings = compiler.warnings();
-    if !warnings.is_empty() {
+    let formatted_warnings: Vec<String> = compiler
+        .warnings()
+        .iter()
+        .map(|w| format!("warning{}: {}", format_warning_location(w), w.message))
+        .collect();
+    if !formatted_warnings.is_empty() {
         if strict {
-            for w in warnings {
-                eprintln!("warning{}: {}", format_warning_location(w), w.message);
+            for w in &formatted_warnings {
+                eprintln!("{}", w);
             }
             return Err(hone::HoneError::compilation_error(format!(
                 "{} warning(s) treated as errors (--strict)",
-                warnings.len()
+                formatted_warnings.len()
             )));
         }
         if !quiet {
-            for w in warnings {
-                eprintln!("warning{}: {}", format_warning_location(w), w.message);
+            for w in &formatted_warnings {
+                eprintln!("{}", w);
             }
         }
     }
 
-    // Handle secrets mode
-    let value = match secrets_mode.as_str() {
-        "placeholder" => value, // default: leave <SECRET:...> placeholders
-        "error" => {
-            // Check if any secret placeholders remain in output
-            let secrets = find_secret_placeholders(&value, "");
-            if !secrets.is_empty() {
-                return Err(hone::HoneError::compilation_error(format!(
-                    "secret placeholders found in output (--secrets-mode=error): {}",
-                    secrets.join(", ")
-                )));
-            }
-            value
-        }
-        "env" => {
-            if !allow_env {
-                return Err(hone::HoneError::io_error(
-                    "--secrets-mode=env requires --allow-env flag".to_string(),
-                ));
-            }
-            resolve_env_secrets(value)
-        }
-        other => {
-            return Err(hone::HoneError::io_error(format!(
-                "unknown secrets mode '{}': expected placeholder, error, or env",
-                other
-            )));
-        }
-    };
+    // Validate secrets mode prerequisites
+    if secrets_mode == "env" && !allow_env {
+        return Err(hone::HoneError::io_error(
+            "--secrets-mode=env requires --allow-env flag".to_string(),
+        ));
+    }
 
-    let result = hone::emit(&value, output_format)?;
+    // Apply secrets mode and emit (supporting both single-document and `---name` multi-document files)
+    let result = if documents.len() <= 1 {
+        let value = documents
+            .into_iter()
+            .next()
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| hone::Value::Object(indexmap::IndexMap::new()));
+        let value = apply_secrets_mode(&value, &secrets_mode)?;
+        hone::emit(&value, output_format)?
+    } else {
+        let mut filtered: Vec<(Option<String>, hone::Value)> = Vec::new();
+        for (name, value) in documents {
+            if name.is_none() && value.is_empty_object() {
+                continue;
+            }
+            let value = apply_secrets_mode(&value, &secrets_mode)?;
+            filtered.push((name, value));
+        }
+        hone::emit_multi(&filtered, output_format)?
+    };
 
     // Store in cache
     if let (Some(ref cache), Some(ref key)) = (&cache, &cache_key) {
-        let cached = hone::cache::CachedResult::new(result.clone(), format_str, file.to_str());
+        let cached = hone::cache::CachedResult::with_warnings(
+            result.clone(),
+            format_str,
+            file.to_str(),
+            formatted_warnings,
+        );
         // Ignore cache write failures
         let _ = cache.put(key, &cached);
     }
@@ -665,16 +693,26 @@ fn format_warning_location(w: &hone::Warning) -> String {
     }
 }
 
-/// Find all secret placeholders in a value tree, returning their paths
+/// Find all secret placeholders in a value tree (standalone or interpolated), returning their paths
 fn find_secret_placeholders(value: &hone::Value, prefix: &str) -> Vec<String> {
     let mut found = Vec::new();
     match value {
-        hone::Value::String(s) if s.starts_with("<SECRET:") && s.ends_with('>') => {
-            found.push(if prefix.is_empty() {
-                s.clone()
-            } else {
-                format!("{} ({})", prefix, s)
-            });
+        hone::Value::String(s) => {
+            let mut rest = s.as_str();
+            while let Some(start) = rest.find("<SECRET:") {
+                let after = &rest[start..];
+                if let Some(end) = after.find('>') {
+                    let placeholder = &after[..=end];
+                    found.push(if prefix.is_empty() {
+                        placeholder.to_string()
+                    } else {
+                        format!("{} ({})", prefix, placeholder)
+                    });
+                    rest = &after[end + 1..];
+                } else {
+                    break;
+                }
+            }
         }
         hone::Value::Object(obj) => {
             for (k, v) in obj {
@@ -697,28 +735,51 @@ fn find_secret_placeholders(value: &hone::Value, prefix: &str) -> Vec<String> {
     found
 }
 
-/// Resolve env:-prefixed secrets from environment variables
-fn resolve_env_secrets(value: hone::Value) -> hone::Value {
+/// Resolve env:-prefixed secrets anywhere inside strings (standalone or interpolated)
+fn resolve_env_secrets(value: hone::Value) -> hone::HoneResult<hone::Value> {
     match value {
-        hone::Value::String(s) if s.starts_with("<SECRET:env:") && s.ends_with('>') => {
-            let env_name = &s[12..s.len() - 1]; // strip "<SECRET:env:" and ">"
-            match std::env::var(env_name) {
-                Ok(val) => hone::Value::String(val),
-                Err(_) => hone::Value::String(s), // leave placeholder if env var not found
+        hone::Value::String(s) if s.contains("<SECRET:env:") => {
+            let mut result = String::with_capacity(s.len());
+            let mut rest = s.as_str();
+            while let Some(start) = rest.find("<SECRET:env:") {
+                result.push_str(&rest[..start]);
+                let after = &rest[start + "<SECRET:env:".len()..];
+                if let Some(end) = after.find('>') {
+                    let env_name = &after[..end];
+                    match std::env::var(env_name) {
+                        Ok(val) => result.push_str(&val),
+                        Err(_) => {
+                            return Err(hone::HoneError::compilation_error(format!(
+                                "environment variable '{}' is not set for secret '<SECRET:env:{}>'",
+                                env_name, env_name
+                            )));
+                        }
+                    }
+                    rest = &after[end + 1..];
+                } else {
+                    result.push_str(&rest[start..]);
+                    rest = "";
+                    break;
+                }
             }
+            result.push_str(rest);
+            Ok(hone::Value::String(result))
         }
         hone::Value::Object(obj) => {
-            let resolved: indexmap::IndexMap<String, hone::Value> = obj
-                .into_iter()
-                .map(|(k, v)| (k, resolve_env_secrets(v)))
-                .collect();
-            hone::Value::Object(resolved)
+            let mut resolved = indexmap::IndexMap::with_capacity(obj.len());
+            for (k, v) in obj {
+                resolved.insert(k, resolve_env_secrets(v)?);
+            }
+            Ok(hone::Value::Object(resolved))
         }
         hone::Value::Array(arr) => {
-            let resolved: Vec<hone::Value> = arr.into_iter().map(resolve_env_secrets).collect();
-            hone::Value::Array(resolved)
+            let mut resolved = Vec::with_capacity(arr.len());
+            for v in arr {
+                resolved.push(resolve_env_secrets(v)?);
+            }
+            Ok(hone::Value::Array(resolved))
         }
-        other => other,
+        other => Ok(other),
     }
 }
 
@@ -729,14 +790,14 @@ fn apply_secrets_mode(value: &hone::Value, secrets_mode: &str) -> hone::HoneResu
         "error" => {
             let secrets = find_secret_placeholders(value, "");
             if !secrets.is_empty() {
-                return Err(hone::HoneError::io_error(format!(
+                return Err(hone::HoneError::compilation_error(format!(
                     "secret placeholders found in output (--secrets-mode=error): {}",
                     secrets.join(", ")
                 )));
             }
             Ok(value.clone())
         }
-        "env" => Ok(resolve_env_secrets(value.clone())),
+        "env" => resolve_env_secrets(value.clone()),
         other => Err(hone::HoneError::io_error(format!(
             "unknown secrets mode '{}': expected placeholder, error, or env",
             other
@@ -1128,33 +1189,12 @@ fn cmd_diff(
         let new_value = hone::compile_file(&file)?;
         (old_value, new_value)
     } else if let Some(ref git_ref) = base {
-        // Git mode: compare current file vs file at git ref
-        let old_source = std::process::Command::new("git")
-            .args(["show", &format!("{}:{}", git_ref, file.display())])
-            .output()
-            .map_err(|e| hone::HoneError::io_error(format!("failed to run git: {}", e)))?;
-
-        if !old_source.status.success() {
-            let stderr = String::from_utf8_lossy(&old_source.stderr);
-            return Err(hone::HoneError::io_error(format!(
-                "git show failed: {}",
-                stderr.trim()
-            )));
-        }
-
-        let old_src = String::from_utf8_lossy(&old_source.stdout).to_string();
-
-        // Compile old version via in-memory eval (no file imports)
-        let mut lexer = hone::Lexer::new(&old_src, Some(file.clone()));
-        let tokens = lexer.tokenize()?;
-        let mut parser = hone::Parser::new(tokens, &old_src, Some(file.clone()));
-        let ast = parser.parse()?;
-        let mut evaluator = hone::Evaluator::new(&old_src);
-        let old_value = evaluator.evaluate(&ast)?;
-
-        // Compile current version
+        // Git mode: compare current file vs file at git ref (supports subdirectories & imports)
+        let canonical = file.canonicalize().map_err(|e| {
+            hone::HoneError::io_error(format!("failed to resolve path {}: {}", file.display(), e))
+        })?;
+        let old_value = hone::compile_at_ref(&canonical, git_ref)?;
         let new_value = hone::compile_file(&file)?;
-
         (old_value, new_value)
     } else if left.is_some() || right.is_some() {
         // Args mode: compare same file with two different arg sets

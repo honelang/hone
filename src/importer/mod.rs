@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::errors::{HoneError, HoneResult};
+use crate::lexer::token::TokenKind;
 
 /// Options for the import process
 #[derive(Debug, Clone, Default)]
@@ -303,9 +304,13 @@ fn write_object(
 
         match v {
             serde_yaml::Value::Mapping(inner_map) if !inner_map.is_empty() => {
-                // Use block syntax: key { ... }
+                // Use block syntax (`key { ... }`), except computed `[...]` keys which need `:`
                 output.push_str(&key);
-                output.push_str(" {\n");
+                if key.starts_with('[') {
+                    output.push_str(": {\n");
+                } else {
+                    output.push_str(" {\n");
+                }
                 write_object_body(
                     output,
                     inner_map,
@@ -346,9 +351,13 @@ fn write_object_body(
 
         match v {
             serde_yaml::Value::Mapping(inner_map) if !inner_map.is_empty() => {
-                // Nested block syntax
+                // Nested block syntax (computed `[...]` keys require `:`)
                 output.push_str(&key);
-                output.push_str(" {\n");
+                if key.starts_with('[') {
+                    output.push_str(": {\n");
+                } else {
+                    output.push_str(" {\n");
+                }
                 write_object_body(output, inner_map, indent + indent_width, indent_width, vars);
                 output.push_str(&" ".repeat(indent));
                 output.push_str("}\n");
@@ -393,49 +402,60 @@ fn format_key(key: &str) -> String {
     }
 }
 
-/// Check if a word is reserved in Hone
+/// Check if a word is reserved in Hone (synced with lexer keyword table)
 fn is_reserved_word(word: &str) -> bool {
-    matches!(
-        word,
-        "let"
-            | "if"
-            | "else"
-            | "for"
-            | "in"
-            | "when"
-            | "import"
-            | "from"
-            | "as"
-            | "true"
-            | "false"
-            | "null"
-            | "assert"
-            | "schema"
-            | "type"
-            | "use"
-    )
+    TokenKind::keyword_from_str(word).is_some() || word == "if"
 }
 
-/// Format a string value with proper escaping
-fn format_string(s: &str) -> String {
-    let needs_escape = s.contains('\\')
-        || s.contains('"')
-        || s.contains('\n')
-        || s.contains('\r')
-        || s.contains('\t');
+/// Escape literal string content for Hone double-quoted strings, including `${` -> `\${`
+/// so literal shell/env placeholders like `${AWS_SECRET_ACCESS_KEY}` do not interpolate.
+fn escape_hone_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            '$' if chars.get(i + 1) == Some(&'{') => out.push_str("\\$"),
+            c => out.push(c),
+        }
+    }
+    out
+}
 
-    if s.contains('\n') && s.lines().count() > 1 {
-        format!("\"\"\"\n{}\n\"\"\"", s)
-    } else if needs_escape {
-        let escaped = s
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-            .replace('\t', "\\t");
-        format!("\"{}\"", escaped)
+/// Format a string value with lossless escaping
+fn format_string(s: &str) -> String {
+    // Only emit triple-quoted block strings when round-tripping through Hone's triple-string
+    // indentation stripping and newline rules is 100% lossless.
+    let can_use_triple = s.contains('\n')
+        && s.lines().count() > 1
+        && !s.contains("\"\"\"")
+        && !s.contains('\r')
+        && !s.contains('\0')
+        && !s.starts_with('\n')
+        && !s.ends_with('\n')
+        && !s.ends_with('"')
+        && s.lines()
+            .filter(|l| !l.trim().is_empty())
+            .any(|l| !l.starts_with(|c: char| c.is_whitespace()));
+
+    if can_use_triple {
+        let mut out = String::with_capacity(s.len() + 8);
+        let chars: Vec<char> = s.chars().collect();
+        for (i, &ch) in chars.iter().enumerate() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '$' if chars.get(i + 1) == Some(&'{') => out.push_str("\\$"),
+                c => out.push(c),
+            }
+        }
+        format!("\"\"\"\n{}\n\"\"\"", out)
     } else {
-        format!("\"{}\"", s)
+        format!("\"{}\"", escape_hone_string(s))
     }
 }
 

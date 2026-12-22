@@ -4,7 +4,6 @@ use wasm_bindgen::prelude::*;
 
 use hone::ast::PolicyLevel;
 use hone::ast::{BodyItem, ImportKind, PreambleItem};
-use hone::evaluator::{merge_values, MergeStrategy};
 use hone::lexer::token::SourceLocation;
 use hone::{
     emit, infer_value, Evaluator, Lexer, OutputFormat, Parser, Type, TypeChecker, Value,
@@ -310,11 +309,20 @@ fn compile_project_inner(
         // Inject imports from already-compiled files
         inject_imports_virtual(&mut evaluator, &ast, &import_paths, &compiled);
 
-        // Get base value from `from` if present
+        // Get base value from `from` if present, and bind `from "..." as alias` if specified
         let base_value = from_path
             .as_ref()
             .and_then(|p| compiled.get(p))
             .map(|(v, _)| v.clone());
+        if let Some(ref val) = base_value {
+            for item in &ast.preamble {
+                if let PreambleItem::From(from_stmt) = item {
+                    if let Some(ref alias) = from_stmt.alias {
+                        evaluator.add_import(alias, val.clone());
+                    }
+                }
+            }
+        }
 
         // Evaluate and extract exports
         let export_names: Vec<String> = ast
@@ -329,20 +337,15 @@ fn compile_project_inner(
             })
             .collect();
 
-        // For the entry point, use evaluate_multi to handle ---name documents
+        // For the entry point, use evaluate_multi_with_base to handle ---name documents
         let is_entry = *file_path == entry_path_normalized;
         let has_documents = !ast.documents.is_empty();
 
         if is_entry && has_documents {
-            // Multi-document entry point: evaluate_multi and emit all docs
-            let mut documents = evaluator.evaluate_multi(&ast).map_err(|e| e.message())?;
-
-            // Merge main document with base if present
-            if let Some(base) = base_value {
-                if let Some((_, ref mut main_value)) = documents.first_mut() {
-                    *main_value = merge_values(base, main_value.clone(), MergeStrategy::Normal);
-                }
-            }
+            // Multi-document entry point: evaluate_multi_with_base and emit all docs
+            let documents = evaluator
+                .evaluate_multi_with_base(&ast, base_value)
+                .map_err(|e| e.message())?;
 
             // Schema validation on main document
             let unchecked_paths = evaluator.unchecked_paths().clone();
@@ -376,7 +379,9 @@ fn compile_project_inner(
             return Ok((output, true));
         }
 
-        let value = evaluator.evaluate(&ast).map_err(|e| e.message())?;
+        let final_value = evaluator
+            .evaluate_with_base(&ast, base_value)
+            .map_err(|e| e.message())?;
 
         let mut exports = HashMap::new();
         for name in export_names {
@@ -385,24 +390,17 @@ fn compile_project_inner(
             }
         }
 
-        // Schema validation
+        // Schema validation on final merged value
         let unchecked_paths = evaluator.unchecked_paths().clone();
         validate_schemas_with_imports(
             &ast,
-            &value,
+            &final_value,
             &source,
             &import_paths,
             &resolver,
             &unchecked_paths,
         )
         .map_err(|e| e.message())?;
-
-        // Merge with base if present
-        let final_value = if let Some(base) = base_value {
-            merge_values(base, value, MergeStrategy::Normal)
-        } else {
-            value
-        };
 
         compiled.insert(file_path.clone(), (final_value, exports));
     }
@@ -980,14 +978,6 @@ fn keys_in_block_at_line_wasm(item: &BodyItem, cursor_line: usize) -> Option<Vec
     None
 }
 
-fn format_type_constraint(constraint: &hone::ast::TypeConstraint) -> String {
-    if constraint.args.is_empty() {
-        constraint.name.clone()
-    } else {
-        format!("{}(...)", constraint.name)
-    }
-}
-
 fn add_fields_from_schema_json(
     schema: &hone::ast::SchemaDefinition,
     all_schemas: &[&hone::ast::SchemaDefinition],
@@ -1017,7 +1007,7 @@ fn add_fields_from_schema_json(
             continue;
         }
 
-        let type_str = format_type_constraint(&field.constraint);
+        let type_str = field.type_expr.display_short();
         let required = if field.optional {
             "optional"
         } else {
@@ -1150,7 +1140,7 @@ pub fn get_hover(source: &str, line: u32, col: u32) -> String {
                             info.push_str(&format!(
                                 "| {} | {} | {} |\n",
                                 field.name,
-                                field.constraint.name,
+                                field.type_expr.display_short(),
                                 if field.optional {
                                     "optional"
                                 } else {

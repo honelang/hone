@@ -15,6 +15,7 @@ pub mod scope;
 pub mod value;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 
@@ -26,11 +27,24 @@ use crate::parser::ast::*;
 /// Used by the type checker to point errors at the offending value, not the `use` statement.
 pub type LocationMap = HashMap<String, SourceLocation>;
 
+/// Lexical environment captured from a module for cross-file user functions.
+#[derive(Debug, Clone)]
+pub struct CapturedEnv {
+    pub vars: HashMap<String, Value>,
+    pub imports: HashMap<String, Value>,
+    pub fns: HashMap<String, UserFunction>,
+    pub module_fns: HashMap<String, HashMap<String, UserFunction>>,
+    pub source: String,
+}
+
 /// A user-defined function stored in the evaluator
 #[derive(Debug, Clone)]
-struct UserFunction {
-    params: Vec<String>,
-    body: Expr,
+pub struct UserFunction {
+    pub params: Vec<String>,
+    pub prelude: Vec<BodyItem>,
+    pub body: Expr,
+    /// Captured lexical environment for imported functions (`None` = current module's preamble scope)
+    pub env: Option<Arc<CapturedEnv>>,
 }
 
 pub use merge::{merge_values, MergeBuilder, MergeStrategy};
@@ -56,6 +70,10 @@ pub struct Evaluator {
     variant_selections: HashMap<String, String>,
     /// User-defined functions (name -> definition)
     user_functions: HashMap<String, UserFunction>,
+    /// Functions exported by whole-imported modules (alias -> (fn_name -> definition))
+    module_functions: HashMap<String, HashMap<String, UserFunction>>,
+    /// Number of scopes belonging to the current document's preamble (for lexical scoping)
+    preamble_scopes_len: usize,
     /// Current recursion depth
     depth: usize,
     /// Maps dot-paths to source locations where keys are defined
@@ -73,6 +91,8 @@ impl Evaluator {
             current_path: Vec::new(),
             variant_selections: HashMap::new(),
             user_functions: HashMap::new(),
+            module_functions: HashMap::new(),
+            preamble_scopes_len: 1,
             depth: 0,
             location_map: LocationMap::new(),
         }
@@ -136,13 +156,25 @@ impl Evaluator {
     ///    key-value output that merges into the result object (not variable definitions).
     ///    Variants must run after all let bindings are resolved so they can reference them.
     pub fn evaluate(&mut self, file: &File) -> HoneResult<Value> {
+        self.evaluate_with_base(file, None)
+    }
+
+    /// Evaluate a file AST on top of an optional `from` base value.
+    ///
+    /// Seeding the output map with `base` preserves `!:` (replace) and `+:` (append)
+    /// semantics across `from` boundaries and nested blocks.
+    pub fn evaluate_with_base(&mut self, file: &File, base: Option<Value>) -> HoneResult<Value> {
         // Pass 1: evaluate preamble items (let bindings, imports, etc.)
         for item in &file.preamble {
             self.eval_preamble_item(item)?;
         }
+        self.preamble_scopes_len = self.scopes.len();
 
-        // Then evaluate body items into an object
-        let mut result = IndexMap::new();
+        // Seed output with base object if present
+        let mut result = match base {
+            Some(Value::Object(obj)) => obj,
+            _ => IndexMap::new(),
+        };
 
         // Pass 2: evaluate variant selections and merge their body items
         for item in &file.preamble {
@@ -158,28 +190,32 @@ impl Evaluator {
         Ok(Value::Object(result))
     }
 
-    /// Evaluate multiple documents and return them as a vector
-    pub fn evaluate_multi(&mut self, file: &File) -> HoneResult<Vec<(Option<String>, Value)>> {
-        let mut results = Vec::new();
+    /// Evaluate a single sub-document on top of an optional `from` base value.
+    /// Expects the caller to manage scope push/pop if injecting sub-document imports beforehand,
+    /// or call `evaluate_sub_document_scoped` when no extra pre-injection is needed.
+    pub fn evaluate_sub_document(
+        &mut self,
+        doc: &Document,
+        base: Option<Value>,
+    ) -> HoneResult<(Value, LocationMap, HashSet<String>)> {
+        let saved_locations = std::mem::take(&mut self.location_map);
+        let saved_unchecked = std::mem::take(&mut self.unchecked_paths);
+        let saved_preamble_len = self.preamble_scopes_len;
 
-        // Evaluate main document
-        let main = self.evaluate(file)?;
-        results.push((None, main));
-
-        // Evaluate sub-documents
-        for doc in &file.documents {
-            // Create a child scope for each document
-            self.scopes.push();
-
-            // Evaluate document preamble
+        let eval_res = (|| -> HoneResult<Value> {
+            // Pass 1: evaluate document preamble
             for item in &doc.preamble {
                 self.eval_preamble_item(item)?;
             }
+            self.preamble_scopes_len = self.scopes.len();
 
-            // Evaluate document body
-            let mut obj = IndexMap::new();
+            // Seed output with base object if present
+            let mut obj = match base {
+                Some(Value::Object(existing)) => existing,
+                _ => IndexMap::new(),
+            };
 
-            // Process variant blocks from sub-document preamble
+            // Pass 2: process variant blocks from sub-document preamble
             for item in &doc.preamble {
                 if let PreambleItem::Variant(variant) = item {
                     self.eval_variant(variant, &mut obj)?;
@@ -190,9 +226,75 @@ impl Evaluator {
                 self.eval_body_item(item, &mut obj)?;
             }
 
-            self.scopes.pop();
+            Ok(Value::Object(obj))
+        })();
 
-            results.push((doc.name.clone(), Value::Object(obj)));
+        let doc_locations = std::mem::replace(&mut self.location_map, saved_locations);
+        let doc_unchecked = std::mem::replace(&mut self.unchecked_paths, saved_unchecked);
+        self.preamble_scopes_len = saved_preamble_len;
+
+        eval_res.map(|v| (v, doc_locations, doc_unchecked))
+    }
+
+    /// Push a child scope (also saving/returning function registries for isolated sub-documents)
+    pub fn push_scope(&mut self) {
+        self.scopes.push();
+    }
+
+    /// Pop the current child scope
+    pub fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    /// Snapshot current user and module function tables (used to isolate sub-documents)
+    pub fn snapshot_functions(
+        &self,
+    ) -> (
+        HashMap<String, UserFunction>,
+        HashMap<String, HashMap<String, UserFunction>>,
+    ) {
+        (self.user_functions.clone(), self.module_functions.clone())
+    }
+
+    /// Restore previously snapshotted function tables
+    pub fn restore_functions(
+        &mut self,
+        snapshot: (
+            HashMap<String, UserFunction>,
+            HashMap<String, HashMap<String, UserFunction>>,
+        ),
+    ) {
+        self.user_functions = snapshot.0;
+        self.module_functions = snapshot.1;
+    }
+
+    /// Evaluate multiple documents and return them as a vector
+    pub fn evaluate_multi(&mut self, file: &File) -> HoneResult<Vec<(Option<String>, Value)>> {
+        self.evaluate_multi_with_base(file, None)
+    }
+
+    /// Evaluate multiple documents with an optional base value for the main document
+    pub fn evaluate_multi_with_base(
+        &mut self,
+        file: &File,
+        base: Option<Value>,
+    ) -> HoneResult<Vec<(Option<String>, Value)>> {
+        let mut results = Vec::new();
+
+        // Evaluate main document
+        let main = self.evaluate_with_base(file, base)?;
+        results.push((None, main));
+
+        // Evaluate sub-documents
+        for doc in &file.documents {
+            let fn_snap = self.snapshot_functions();
+            self.scopes.push();
+            let doc_res = self.evaluate_sub_document(doc, None);
+            self.scopes.pop();
+            self.restore_functions(fn_snap);
+
+            let (val, _, _) = doc_res?;
+            results.push((doc.name.clone(), val));
         }
 
         Ok(results)
@@ -239,7 +341,9 @@ impl Evaluator {
                     fn_def.name.clone(),
                     UserFunction {
                         params: fn_def.params.clone(),
+                        prelude: fn_def.prelude.clone(),
                         body: fn_def.body.clone(),
+                        env: None,
                     },
                 );
             }
@@ -287,6 +391,24 @@ impl Evaluator {
             Some(v)
         });
 
+        // Validate declared expect type name upfront so typos (e.g. `strng`) fail loudly
+        let valid_expect_type = matches!(
+            expect.type_name.as_str(),
+            "string" | "int" | "float" | "bool" | "array" | "object" | "any"
+        );
+        if !valid_expect_type {
+            return Err(HoneError::TypeMismatch {
+                src: self.source.clone(),
+                span: (expect.location.offset, expect.location.length).into(),
+                expected: "one of: string, int, float, bool, array, object, any".to_string(),
+                found: expect.type_name.clone(),
+                help: format!(
+                    "unknown expect type '{}'; valid types are string, int, float, bool, array, object, any",
+                    expect.type_name
+                ),
+            });
+        }
+
         match current_value {
             Some(value) => {
                 // Value exists - validate type
@@ -295,8 +417,10 @@ impl Evaluator {
                     "int" => matches!(value, Value::Int(_)),
                     "float" => matches!(value, Value::Float(_) | Value::Int(_)),
                     "bool" => matches!(value, Value::Bool(_)),
+                    "array" => matches!(value, Value::Array(_)),
+                    "object" => matches!(value, Value::Object(_)),
                     "any" => true,
-                    _ => true, // unknown types pass through
+                    _ => unreachable!("validated above"),
                 };
                 if !type_ok {
                     return Err(HoneError::TypeMismatch {
@@ -431,6 +555,20 @@ impl Evaluator {
                 self.current_path.push(key.clone());
                 let path_str = self.current_path.join(".");
                 self.location_map.insert(path_str, kv.location.clone());
+
+                // When assigning an inline object literal with `:` over an existing object,
+                // evaluate into the existing object so nested `!:` and `+:` operators apply.
+                if matches!(kv.op, AssignOp::Colon) {
+                    if let Expr::Object(ref obj_expr) = kv.value {
+                        if let Some(Value::Object(existing_obj)) = target.get(&key).cloned() {
+                            let merged = self.eval_object_with_base(obj_expr, existing_obj)?;
+                            self.current_path.pop();
+                            target.insert(key, merged);
+                            return Ok(());
+                        }
+                    }
+                }
+
                 let value = self.eval_expr(&kv.value)?;
                 self.current_path.pop();
 
@@ -470,40 +608,42 @@ impl Evaluator {
                 }
             }
             BodyItem::Block(block) => {
-                // Block is shorthand for key: { ... }
+                // Block is shorthand for key: { ... }.
+                // Seed with existing object if present so nested `!:` and `+:` apply over inherited keys.
                 self.current_path.push(block.name.clone());
                 let path_str = self.current_path.join(".");
                 self.location_map.insert(path_str, block.location.clone());
                 self.scopes.push();
-                let mut obj = IndexMap::new();
+                let mut obj = match target.get(&block.name).cloned() {
+                    Some(Value::Object(existing)) => existing,
+                    _ => IndexMap::new(),
+                };
                 for item in &block.items {
                     self.eval_body_item(item, &mut obj)?;
                 }
                 self.scopes.pop();
                 self.current_path.pop();
 
-                // Merge with existing value if present (deep merge)
-                let new_value = Value::Object(obj);
-                match target.get(&block.name).cloned() {
-                    Some(existing) => {
-                        let merged = merge_values(existing, new_value, MergeStrategy::Normal);
-                        target.insert(block.name.clone(), merged);
-                    }
-                    None => {
-                        target.insert(block.name.clone(), new_value);
-                    }
-                }
+                target.insert(block.name.clone(), Value::Object(obj));
             }
             BodyItem::When(when) => {
                 self.eval_when_body(when, target)?;
             }
             BodyItem::For(for_loop) => {
-                // For loops at body level merge key-value pairs into the target object
+                // For loops at body level deep-merge key-value pairs into the target object
                 let results = self.eval_for_in_array(for_loop)?;
                 for result in results {
                     if let Value::Object(obj) = result {
                         for (k, v) in obj {
-                            target.insert(k, v);
+                            match target.get(&k).cloned() {
+                                Some(existing) => {
+                                    let merged = merge_values(existing, v, MergeStrategy::Normal);
+                                    target.insert(k, merged);
+                                }
+                                None => {
+                                    target.insert(k, v);
+                                }
+                            }
                         }
                     }
                 }
@@ -557,7 +697,15 @@ impl Evaluator {
                             format!("{}.{}", self.current_path.join("."), k)
                         };
                         self.location_map.insert(path_str, spread.location.clone());
-                        target.insert(k, v);
+                        match target.get(&k).cloned() {
+                            Some(existing) => {
+                                let merged = merge_values(existing, v, MergeStrategy::Normal);
+                                target.insert(k, merged);
+                            }
+                            None => {
+                                target.insert(k, v);
+                            }
+                        }
                     }
                 } else {
                     return Err(HoneError::TypeMismatch {
@@ -630,6 +778,7 @@ impl Evaluator {
             Expr::Unary(unary) => self.eval_unary(unary),
             Expr::Call(call) => self.eval_call(call),
             Expr::Index(idx) => self.eval_index(idx),
+            Expr::FieldAccess(fa) => self.eval_field_access(fa),
             Expr::Conditional(cond) => self.eval_conditional(cond),
             Expr::Annotated(ann) => {
                 // Record @unchecked paths for the type checker to skip
@@ -804,8 +953,16 @@ impl Evaluator {
 
     /// Evaluate an object literal
     fn eval_object(&mut self, obj: &ObjectExpr) -> HoneResult<Value> {
+        self.eval_object_with_base(obj, IndexMap::new())
+    }
+
+    /// Evaluate an object literal on top of an existing map (preserves nested `!:` / `+:` merge ops)
+    fn eval_object_with_base(
+        &mut self,
+        obj: &ObjectExpr,
+        mut result: IndexMap<String, Value>,
+    ) -> HoneResult<Value> {
         self.scopes.push();
-        let mut result = IndexMap::new();
 
         for item in &obj.items {
             self.eval_body_item(item, &mut result)?;
@@ -817,19 +974,22 @@ impl Evaluator {
 
     /// Evaluate a for loop in array context
     fn eval_for_in_array(&mut self, for_loop: &ForLoop) -> HoneResult<Vec<Value>> {
+        enum IterEntry {
+            Array(usize, Value),
+            Object(String, Value),
+        }
+
         let iterable = self.eval_expr(&for_loop.iterable)?;
-        let items = match iterable {
-            Value::Array(arr) => arr.into_iter().enumerate().collect(),
-            Value::Object(obj) => obj
+        let items: Vec<IterEntry> = match iterable {
+            Value::Array(arr) => arr
                 .into_iter()
                 .enumerate()
-                .map(|(i, (k, v))| {
-                    let mut pair = IndexMap::new();
-                    pair.insert("key".to_string(), Value::String(k));
-                    pair.insert("value".to_string(), v);
-                    (i, Value::Object(pair))
-                })
-                .collect::<Vec<_>>(),
+                .map(|(i, v)| IterEntry::Array(i, v))
+                .collect(),
+            Value::Object(obj) => obj
+                .into_iter()
+                .map(|(k, v)| IterEntry::Object(k, v))
+                .collect(),
             other => {
                 return Err(HoneError::TypeMismatch {
                     src: self.source.clone(),
@@ -843,26 +1003,36 @@ impl Evaluator {
 
         let mut result = Vec::new();
 
-        for (idx, item) in items {
+        for entry in items {
             self.scopes.push();
 
-            // Bind loop variable(s)
-            match &for_loop.binding {
-                ForBinding::Single(name) => {
+            // Bind loop variable(s) based on the actual iterable kind
+            match (&for_loop.binding, entry) {
+                (ForBinding::Single(name), IterEntry::Array(_, item)) => {
                     self.scopes.define(name, item);
                 }
-                ForBinding::Pair(k, v) => {
-                    if let Value::Object(obj) = item {
-                        // Object iteration: pair binding gives (key, value)
-                        if let (Some(key), Some(val)) = (obj.get("key"), obj.get("value")) {
-                            self.scopes.define(k, key.clone());
-                            self.scopes.define(v, val.clone());
-                        }
-                    } else {
-                        // Array iteration: pair binding gives (index, element)
-                        self.scopes.define(k, Value::Int(idx as i64));
-                        self.scopes.define(v, item);
-                    }
+                (ForBinding::Single(name), IterEntry::Object(k, v)) => {
+                    let mut pair = IndexMap::new();
+                    pair.insert("key".to_string(), Value::String(k));
+                    pair.insert("value".to_string(), v);
+                    self.scopes.define(name, Value::Object(pair));
+                }
+                (ForBinding::Pair(idx_name, val_name), IterEntry::Array(idx, item)) => {
+                    self.scopes.define(idx_name, Value::Int(idx as i64));
+                    self.scopes.define(val_name, item);
+                }
+                (ForBinding::Pair(k_name, v_name), IterEntry::Object(k, v)) => {
+                    self.scopes.define(k_name, Value::String(k));
+                    self.scopes.define(v_name, v);
+                }
+            }
+
+            // Optional `when` filter clause
+            if let Some(ref filter_expr) = for_loop.filter {
+                let keep = self.eval_expr(filter_expr)?;
+                if !keep.is_truthy() {
+                    self.scopes.pop();
+                    continue;
                 }
             }
 
@@ -1139,34 +1309,41 @@ impl Evaluator {
 
     /// Evaluate a function call
     fn eval_call(&mut self, call: &CallExpr) -> HoneResult<Value> {
-        // Get the function name
-        let func_name = match &*call.func {
-            Expr::Ident(name, _) => name.clone(),
-            Expr::Path(path) => {
-                // For now, only support simple function names
-                // Method calls (obj.method()) would need more work
-                if path.parts.len() == 1 {
-                    if let PathPart::Ident(name) = &path.parts[0] {
-                        name.clone()
-                    } else {
-                        return Err(HoneError::TypeMismatch {
-                            src: self.source.clone(),
-                            span: (call.location.offset, call.location.length).into(),
-                            expected: "function name".to_string(),
-                            found: "path expression".to_string(),
-                            help: "only simple function names are supported".to_string(),
-                        });
-                    }
-                } else {
+        // Resolve function target: either a bare function name or a module-qualified `alias.fn`
+        enum CallTarget {
+            Direct(String),
+            Module(String, String),
+        }
+
+        let target = match &*call.func {
+            Expr::Ident(name, _) => CallTarget::Direct(name.clone()),
+            Expr::Path(path) => match path.parts.as_slice() {
+                [PathPart::Ident(name)] => CallTarget::Direct(name.clone()),
+                [PathPart::Ident(alias), PathPart::Ident(name)] => {
+                    CallTarget::Module(alias.clone(), name.clone())
+                }
+                _ => {
                     return Err(HoneError::TypeMismatch {
                         src: self.source.clone(),
                         span: (call.location.offset, call.location.length).into(),
-                        expected: "function name".to_string(),
+                        expected: "function name or module.function".to_string(),
                         found: "path expression".to_string(),
-                        help: "method calls are not supported".to_string(),
+                        help: "only named functions and imported module functions (alias.fn) can be called".to_string(),
                     });
                 }
-            }
+            },
+            Expr::FieldAccess(fa) if !fa.optional => match &*fa.base {
+                Expr::Ident(alias, _) => CallTarget::Module(alias.clone(), fa.field.clone()),
+                _ => {
+                    return Err(HoneError::TypeMismatch {
+                        src: self.source.clone(),
+                        span: (call.location.offset, call.location.length).into(),
+                        expected: "function name or module.function".to_string(),
+                        found: "field access expression".to_string(),
+                        help: "method calls on arbitrary values are not supported".to_string(),
+                    });
+                }
+            },
             _ => {
                 return Err(HoneError::TypeMismatch {
                     src: self.source.clone(),
@@ -1178,58 +1355,185 @@ impl Evaluator {
             }
         };
 
-        // Evaluate arguments
+        // Evaluate arguments in caller's scope before invoking target
         let args: Vec<Value> = call
             .args
             .iter()
             .map(|a| self.eval_expr(a))
             .collect::<HoneResult<_>>()?;
 
-        // Check user-defined functions first
-        if let Some(user_fn) = self.user_functions.get(&func_name).cloned() {
-            if args.len() != user_fn.params.len() {
-                return Err(HoneError::TypeMismatch {
+        match target {
+            CallTarget::Module(alias, fn_name) => {
+                if let Some(mod_fns) = self.module_functions.get(&alias) {
+                    if let Some(user_fn) = mod_fns.get(&fn_name).cloned() {
+                        let display_name = format!("{}.{}", alias, fn_name);
+                        return self.invoke_user_function(
+                            &display_name,
+                            user_fn,
+                            args,
+                            &call.location,
+                        );
+                    }
+                }
+                let available: Vec<String> = self
+                    .module_functions
+                    .get(&alias)
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                let help = if !available.is_empty() {
+                    crate::errors::undefined_variable_help(&fn_name, &available)
+                } else {
+                    format!(
+                        "'{}' has no exported function '{}' (method calls on values are not supported)",
+                        alias, fn_name
+                    )
+                };
+                Err(HoneError::UndefinedVariable {
                     src: self.source.clone(),
                     span: (call.location.offset, call.location.length).into(),
-                    expected: format!("{} argument(s) for fn {}", user_fn.params.len(), func_name),
-                    found: format!("{} argument(s)", args.len()),
-                    help: format!(
-                        "fn {}({}) takes exactly {} argument(s)",
-                        func_name,
-                        user_fn.params.join(", "),
-                        user_fn.params.len()
-                    ),
-                });
+                    name: format!("{}.{}", alias, fn_name),
+                    help,
+                })
             }
+            CallTarget::Direct(func_name) => {
+                // Check user-defined functions first
+                if let Some(user_fn) = self.user_functions.get(&func_name).cloned() {
+                    return self.invoke_user_function(&func_name, user_fn, args, &call.location);
+                }
 
-            // Create a new scope with parameter bindings
-            self.scopes.push();
-            for (param, arg) in user_fn.params.iter().zip(args.iter()) {
-                self.scopes.define(param, arg.clone());
+                // Gate env/file behind --allow-env
+                if !self.allow_env && (func_name == "env" || func_name == "file") {
+                    let help = if func_name == "env" {
+                        "env() reads environment variables, making output non-deterministic\n  = in CI/CD, prefer: --set key=\"$VALUE\"\n  = for local development: hone compile --allow-env <file>".to_string()
+                    } else {
+                        "file() reads external files, making output non-deterministic\n  = for local development: hone compile --allow-env <file>".to_string()
+                    };
+                    return Err(HoneError::EnvNotAllowed {
+                        src: self.source.clone(),
+                        span: (call.location.offset, call.location.length).into(),
+                        func_name: func_name.clone(),
+                        help,
+                    });
+                }
+
+                // Call built-in function
+                builtins::call_builtin(&func_name, args, &call.location, &self.source)
             }
-
-            let result = self.eval_expr(&user_fn.body);
-            self.scopes.pop();
-            return result;
         }
+    }
 
-        // Gate env/file behind --allow-env
-        if !self.allow_env && (func_name == "env" || func_name == "file") {
-            let help = if func_name == "env" {
-                "env() reads environment variables, making output non-deterministic\n  = in CI/CD, prefer: --set key=\"$VALUE\"\n  = for local development: hone compile --allow-env <file>".to_string()
-            } else {
-                "file() reads external files, making output non-deterministic\n  = for local development: hone compile --allow-env <file>".to_string()
-            };
-            return Err(HoneError::EnvNotAllowed {
+    /// Invoke a user-defined function with lexical scoping and optional prelude statements
+    fn invoke_user_function(
+        &mut self,
+        func_name: &str,
+        user_fn: UserFunction,
+        args: Vec<Value>,
+        call_loc: &SourceLocation,
+    ) -> HoneResult<Value> {
+        if args.len() != user_fn.params.len() {
+            return Err(HoneError::TypeMismatch {
                 src: self.source.clone(),
-                span: (call.location.offset, call.location.length).into(),
-                func_name: func_name.clone(),
-                help,
+                span: (call_loc.offset, call_loc.length).into(),
+                expected: format!("{} argument(s) for fn {}", user_fn.params.len(), func_name),
+                found: format!("{} argument(s)", args.len()),
+                help: format!(
+                    "fn {}({}) takes exactly {} argument(s)",
+                    func_name,
+                    user_fn.params.join(", "),
+                    user_fn.params.len()
+                ),
             });
         }
 
-        // Call built-in function
-        builtins::call_builtin(&func_name, args, &call.location, &self.source)
+        // Save caller state and set up the function's lexical environment
+        let saved_scopes;
+        let saved_user_fns;
+        let saved_mod_fns;
+        let saved_source;
+        let saved_preamble_len;
+
+        if let Some(ref env) = user_fn.env {
+            saved_scopes = Some(std::mem::replace(
+                &mut self.scopes,
+                ScopeStack::from_captured(&env.vars, &env.imports),
+            ));
+            saved_user_fns = Some(std::mem::replace(&mut self.user_functions, env.fns.clone()));
+            saved_mod_fns = Some(std::mem::replace(
+                &mut self.module_functions,
+                env.module_fns.clone(),
+            ));
+            saved_source = Some(std::mem::replace(&mut self.source, env.source.clone()));
+            saved_preamble_len = std::mem::replace(&mut self.preamble_scopes_len, 1);
+        } else if self.scopes.len() > self.preamble_scopes_len {
+            // Isolate local function from dynamic block/for scopes in the same file
+            let lex_scopes = self.scopes.prefix_clone(self.preamble_scopes_len);
+            saved_scopes = Some(std::mem::replace(&mut self.scopes, lex_scopes));
+            saved_user_fns = None;
+            saved_mod_fns = None;
+            saved_source = None;
+            saved_preamble_len = self.preamble_scopes_len;
+        } else {
+            saved_scopes = None;
+            saved_user_fns = None;
+            saved_mod_fns = None;
+            saved_source = None;
+            saved_preamble_len = self.preamble_scopes_len;
+        }
+
+        self.scopes.push();
+        for (param, arg) in user_fn.params.iter().zip(args.iter()) {
+            self.scopes.define(param, arg.clone());
+        }
+
+        let result = (|| -> HoneResult<Value> {
+            let mut dummy = IndexMap::new();
+            for stmt in &user_fn.prelude {
+                self.eval_body_item(stmt, &mut dummy)?;
+            }
+            self.eval_expr(&user_fn.body)
+        })();
+
+        self.scopes.pop();
+        if let Some(old_scopes) = saved_scopes {
+            self.scopes = old_scopes;
+        }
+        if let Some(old_fns) = saved_user_fns {
+            self.user_functions = old_fns;
+        }
+        if let Some(old_mod_fns) = saved_mod_fns {
+            self.module_functions = old_mod_fns;
+        }
+        if let Some(old_source) = saved_source {
+            self.source = old_source;
+        }
+        self.preamble_scopes_len = saved_preamble_len;
+
+        result
+    }
+
+    /// Evaluate a field access expression (`base.field` or `base?.field`)
+    fn eval_field_access(&mut self, fa: &FieldAccessExpr) -> HoneResult<Value> {
+        let base = self.eval_expr(&fa.base)?;
+        match base {
+            Value::Null if fa.optional => Ok(Value::Null),
+            Value::Object(ref obj) => Ok(obj.get(&fa.field).cloned().unwrap_or(Value::Null)),
+            other => Err(HoneError::TypeMismatch {
+                src: self.source.clone(),
+                span: (fa.location.offset, fa.location.length).into(),
+                expected: if fa.optional {
+                    "object or null".to_string()
+                } else {
+                    "object".to_string()
+                },
+                found: other.type_name().to_string(),
+                help: format!(
+                    "cannot access {}{} on {}",
+                    if fa.optional { "?." } else { "." },
+                    fa.field,
+                    other.type_name()
+                ),
+            }),
+        }
     }
 
     /// Evaluate an index expression
@@ -1296,10 +1600,45 @@ impl Evaluator {
         self.user_functions.keys().cloned().collect()
     }
 
-    /// Register a user-defined function (for import)
+    /// Register a user-defined function (for import, backward-compatible helper)
     pub fn register_user_function(&mut self, name: String, params: Vec<String>, body: Expr) {
-        self.user_functions
-            .insert(name, UserFunction { params, body });
+        self.user_functions.insert(
+            name,
+            UserFunction {
+                params,
+                prelude: Vec::new(),
+                body,
+                env: None,
+            },
+        );
+    }
+
+    /// Register a full user-defined function with optional prelude and captured lexical env
+    pub fn register_user_function_full(&mut self, name: String, func: UserFunction) {
+        self.user_functions.insert(name, func);
+    }
+
+    /// Register all functions exported by a whole-imported module under `alias`
+    pub fn register_module_functions(
+        &mut self,
+        alias: impl Into<String>,
+        funcs: HashMap<String, UserFunction>,
+    ) {
+        if !funcs.is_empty() {
+            self.module_functions.insert(alias.into(), funcs);
+        }
+    }
+
+    /// Export a captured lexical environment snapshot of this module after preamble evaluation
+    pub fn export_captured_env(&self) -> CapturedEnv {
+        let (vars, imports) = self.scopes.snapshot_flat();
+        CapturedEnv {
+            vars,
+            imports,
+            fns: self.user_functions.clone(),
+            module_fns: self.module_functions.clone(),
+            source: self.source.clone(),
+        }
     }
 
     /// Evaluate a when/else chain in body context (merges items into target object)
@@ -1934,7 +2273,7 @@ config {
         // Directly test the depth check by pre-setting depth near the limit
         // and evaluating a simple expression
         use crate::lexer::token::SourceLocation;
-        use crate::parser::ast::{BinaryExpr, BinaryOp, Expr};
+        use crate::parser::ast::Expr;
 
         let source = "test";
         let mut evaluator = Evaluator::new(source);

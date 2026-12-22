@@ -171,6 +171,37 @@ impl TokenKind {
         )
     }
 
+    /// Return the source spelling if this token is a keyword
+    pub fn keyword_str(&self) -> Option<&'static str> {
+        match self {
+            TokenKind::Let => Some("let"),
+            TokenKind::From => Some("from"),
+            TokenKind::Import => Some("import"),
+            TokenKind::As => Some("as"),
+            TokenKind::When => Some("when"),
+            TokenKind::For => Some("for"),
+            TokenKind::In => Some("in"),
+            TokenKind::Schema => Some("schema"),
+            TokenKind::Type => Some("type"),
+            TokenKind::Assert => Some("assert"),
+            TokenKind::Use => Some("use"),
+            TokenKind::Extends => Some("extends"),
+            TokenKind::Doc => Some("doc"),
+            TokenKind::Variant => Some("variant"),
+            TokenKind::Else => Some("else"),
+            TokenKind::Expect => Some("expect"),
+            TokenKind::Secret => Some("secret"),
+            TokenKind::Policy => Some("policy"),
+            TokenKind::Deny => Some("deny"),
+            TokenKind::Warn => Some("warn"),
+            TokenKind::Fn => Some("fn"),
+            TokenKind::Null => Some("null"),
+            TokenKind::True => Some("true"),
+            TokenKind::False => Some("false"),
+            _ => None,
+        }
+    }
+
     /// Get the keyword from a string, if it matches
     pub fn keyword_from_str(s: &str) -> Option<TokenKind> {
         match s {

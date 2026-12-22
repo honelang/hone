@@ -149,7 +149,7 @@ pub struct SchemaDefinition {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaField {
     pub name: String,
-    pub constraint: TypeConstraint,
+    pub type_expr: TypeExpr,
     pub optional: bool,
     pub default: Option<Expr>,
     pub location: SourceLocation,
@@ -163,22 +163,51 @@ pub struct TypeAliasDefinition {
     pub location: SourceLocation,
 }
 
-/// Type expression: can be a simple type, union, or intersection with constraints
+/// Type expression: can be a simple type, literal enum, array/map generic, optional, or union
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExpr {
     /// Named type with optional args (e.g., "int", "int(1, 65535)", "Port")
     Named { name: String, args: Vec<Expr> },
+    /// String literal type (e.g., `"deny"`, `"legacy"`)
+    StringLiteral(String),
     /// Array type (e.g., "array<string>")
     Array(Box<TypeExpr>),
+    /// Map type (e.g., "map<string>")
+    Map(Box<TypeExpr>),
     /// Optional type (e.g., "int?")
     Optional(Box<TypeExpr>),
-    /// Union type (e.g., "int | string")
+    /// Union type (e.g., "int | string" or `"deny" | "legacy"`)
     Union(Vec<TypeExpr>),
 }
 
-/// Use statement: `use schema_name`
+impl TypeExpr {
+    /// Format a compact human-readable representation for hover/completions
+    pub fn display_short(&self) -> String {
+        match self {
+            TypeExpr::Named { name, args } => {
+                if args.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{}(...)", name)
+                }
+            }
+            TypeExpr::StringLiteral(s) => format!("\"{}\"", s),
+            TypeExpr::Array(inner) => format!("array<{}>", inner.display_short()),
+            TypeExpr::Map(inner) => format!("map<{}>", inner.display_short()),
+            TypeExpr::Optional(inner) => format!("{}?", inner.display_short()),
+            TypeExpr::Union(types) => types
+                .iter()
+                .map(|t| t.display_short())
+                .collect::<Vec<_>>()
+                .join(" | "),
+        }
+    }
+}
+
+/// Use statement: `use schema_name` or `use alias.schema_name`
 #[derive(Debug, Clone, PartialEq)]
 pub struct UseStatement {
+    pub alias: Option<String>,
     pub schema_name: String,
     pub location: SourceLocation,
 }
@@ -243,14 +272,16 @@ pub struct SecretDeclaration {
     pub location: SourceLocation,
 }
 
-/// Function definition: `fn name(params) { body }`
+/// Function definition: `fn name(params) { [let/assert...] body }`
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDefinition {
     /// Function name
     pub name: String,
     /// Parameter names
     pub params: Vec<String>,
-    /// Function body expression
+    /// Optional local `let` / `assert` statements before the return expression
+    pub prelude: Vec<BodyItem>,
+    /// Function body expression (return value)
     pub body: Expr,
     pub location: SourceLocation,
 }
@@ -312,11 +343,12 @@ pub enum ElseBranch {
     Else(Vec<BodyItem>, SourceLocation),
 }
 
-/// For loop: `for item in iterable { ... }`
+/// For loop: `for item in iterable [when condition] { ... }`
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForLoop {
     pub binding: ForBinding,
     pub iterable: Expr,
+    pub filter: Option<Box<Expr>>,
     pub body: ForBody,
     pub location: SourceLocation,
 }
@@ -372,6 +404,8 @@ pub enum Expr {
     Ident(String, SourceLocation),
     /// Path expression: `a.b.c`
     Path(PathExpr),
+    /// Member access on an arbitrary expression: `expr.field` or `expr?.field`
+    FieldAccess(FieldAccessExpr),
     /// Array literal: `[a, b, c]`
     Array(ArrayExpr),
     /// Object literal: `{ key: value }`
@@ -407,6 +441,7 @@ impl Expr {
             Expr::String(s) => &s.location,
             Expr::Ident(_, loc) => loc,
             Expr::Path(p) => &p.location,
+            Expr::FieldAccess(f) => &f.location,
             Expr::Array(a) => &a.location,
             Expr::Object(o) => &o.location,
             Expr::Binary(b) => &b.location,
@@ -453,6 +488,10 @@ impl Expr {
                 })
                 .collect::<Vec<_>>()
                 .join("."),
+            Expr::FieldAccess(f) => {
+                let sep = if f.optional { "?." } else { "." };
+                format!("{}{}{}", f.base.display(), sep, f.field)
+            }
             Expr::Binary(b) => {
                 format!("{} {} {}", b.left.display(), b.op, b.right.display())
             }
@@ -499,6 +538,9 @@ impl Expr {
                     .collect::<Vec<_>>()
                     .join(".");
                 vars.push(name);
+            }
+            Expr::FieldAccess(f) => {
+                f.base.collect_variables_inner(vars);
             }
             Expr::Binary(b) => {
                 b.left.collect_variables_inner(vars);
@@ -552,6 +594,15 @@ pub enum StringPart {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PathExpr {
     pub parts: Vec<PathPart>,
+    pub location: SourceLocation,
+}
+
+/// Member access on an arbitrary expression: `expr.field` or `expr?.field`
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldAccessExpr {
+    pub base: Box<Expr>,
+    pub field: String,
+    pub optional: bool,
     pub location: SourceLocation,
 }
 

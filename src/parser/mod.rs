@@ -374,7 +374,7 @@ impl Parser {
         }
 
         self.expect(&TokenKind::Colon)?;
-        let constraint = self.parse_type_constraint()?;
+        let type_expr = self.parse_type_expr()?;
 
         let default = if self.check(&TokenKind::Eq) {
             self.advance();
@@ -386,7 +386,7 @@ impl Parser {
         let end_loc = self.previous_location();
         Ok(SchemaField {
             name,
-            constraint,
+            type_expr,
             optional,
             default,
             location: start_loc.span_to(&end_loc),
@@ -441,22 +441,16 @@ impl Parser {
         })
     }
 
-    /// Parse type expression: handles unions, optionals, and arrays
+    /// Parse type expression: handles unions (`A | B`), optionals (`T?`), generics (`array<T>`, `map<T>`), and string literal enums
     fn parse_type_expr(&mut self) -> HoneResult<TypeExpr> {
-        let mut expr = self.parse_type_primary()?;
-
-        // Check for optional suffix
-        if self.check(&TokenKind::Question) {
-            self.advance();
-            expr = TypeExpr::Optional(Box::new(expr));
-        }
+        let mut expr = self.parse_type_atom()?;
 
         // Check for union (| type2 | type3)
         if self.check(&TokenKind::Pipe) {
             let mut types = vec![expr];
             while self.check(&TokenKind::Pipe) {
                 self.advance();
-                types.push(self.parse_type_primary()?);
+                types.push(self.parse_type_atom()?);
             }
             expr = TypeExpr::Union(types);
         }
@@ -464,16 +458,53 @@ impl Parser {
         Ok(expr)
     }
 
-    /// Parse primary type expression: name, name(args), or array<T>
+    /// Parse a type primary with optional `?` suffix
+    fn parse_type_atom(&mut self) -> HoneResult<TypeExpr> {
+        let mut expr = self.parse_type_primary()?;
+        if self.check(&TokenKind::Question) {
+            self.advance();
+            expr = TypeExpr::Optional(Box::new(expr));
+        }
+        Ok(expr)
+    }
+
+    /// Parse primary type expression: name, name(args), array<T>, map<T>, null, or "literal"
     fn parse_type_primary(&mut self) -> HoneResult<TypeExpr> {
+        // String literal type for enums: "deny" | "legacy" | "open"
+        if let TokenKind::String(s) = &self.current().kind {
+            let s = s.clone();
+            self.advance();
+            return Ok(TypeExpr::StringLiteral(s));
+        }
+
+        // `null` keyword as a type name (e.g. `string | null`)
+        if self.check(&TokenKind::Null) {
+            self.advance();
+            return Ok(TypeExpr::Named {
+                name: "null".to_string(),
+                args: Vec::new(),
+            });
+        }
+
+        let name_loc = self.current_location();
         let name = self.expect_ident("type name")?;
 
-        // Check for array<T> syntax
+        // Check for generic type syntax: array<T> or map<T>
         if self.check(&TokenKind::Lt) {
             self.advance();
             let elem_type = self.parse_type_expr()?;
             self.expect(&TokenKind::Gt)?;
-            Ok(TypeExpr::Array(Box::new(elem_type)))
+            match name.as_str() {
+                "array" => Ok(TypeExpr::Array(Box::new(elem_type))),
+                "map" => Ok(TypeExpr::Map(Box::new(elem_type))),
+                _ => Err(HoneError::unexpected_token(
+                    self.source.clone(),
+                    &name_loc,
+                    "'array' or 'map'",
+                    format!("{}<...>", name),
+                    "only 'array<T>' and 'map<T>' accept generic type parameters",
+                )),
+            }
         } else if self.check(&TokenKind::LeftParen) {
             // Parse name(args) syntax like int(1, 65535)
             self.advance();
@@ -494,15 +525,23 @@ impl Parser {
         }
     }
 
-    /// Parse use statement: `use schema_name`
+    /// Parse use statement: `use schema_name` or `use alias.schema_name`
     fn parse_use(&mut self) -> HoneResult<UseStatement> {
         let start_loc = self.current_location();
         self.expect(&TokenKind::Use)?;
 
-        let schema_name = self.expect_ident("schema name")?;
+        let first = self.expect_ident("schema name")?;
+        let (alias, schema_name) = if self.check(&TokenKind::Dot) {
+            self.advance();
+            let name = self.expect_ident("schema name")?;
+            (Some(first), name)
+        } else {
+            (None, first)
+        };
 
         let end_loc = self.previous_location();
         Ok(UseStatement {
+            alias,
             schema_name,
             location: start_loc.span_to(&end_loc),
         })
@@ -687,7 +726,7 @@ impl Parser {
         })
     }
 
-    /// Parse function definition: `fn name(params) { expr }`
+    /// Parse function definition: `fn name(params) { [let/assert...] expr }`
     fn parse_fn_def(&mut self) -> HoneResult<FnDefinition> {
         let start_loc = self.current_location();
         self.expect(&TokenKind::Fn)?;
@@ -706,9 +745,18 @@ impl Parser {
         }
         self.expect(&TokenKind::RightParen)?;
 
-        // Parse body: { expr }
+        // Parse body: { [let/assert statements...] expr }
         self.expect(&TokenKind::LeftBrace)?;
         self.skip_newlines();
+        let mut prelude = Vec::new();
+        while self.check(&TokenKind::Let) || self.check(&TokenKind::Assert) {
+            if self.check(&TokenKind::Let) {
+                prelude.push(BodyItem::Let(self.parse_let()?));
+            } else {
+                prelude.push(BodyItem::Assert(self.parse_assert()?));
+            }
+            self.skip_newlines();
+        }
         let body = self.parse_expr()?;
         self.skip_newlines();
         self.expect(&TokenKind::RightBrace)?;
@@ -717,6 +765,7 @@ impl Parser {
         Ok(FnDefinition {
             name,
             params,
+            prelude,
             body,
             location: start_loc.span_to(&end_loc),
         })
@@ -797,6 +846,14 @@ impl Parser {
         self.expect(&TokenKind::In)?;
         let iterable = self.parse_expr()?;
 
+        // Optional filter guard: `for x in items when cond { ... }`
+        let filter = if self.check(&TokenKind::When) {
+            self.advance();
+            Some(Box::new(self.parse_expr()?))
+        } else {
+            None
+        };
+
         self.expect(&TokenKind::LeftBrace)?;
         self.skip_newlines();
 
@@ -832,6 +889,7 @@ impl Parser {
         Ok(ForLoop {
             binding,
             iterable,
+            filter,
             body,
             location: start_loc.span_to(&end_loc),
         })
@@ -874,6 +932,37 @@ impl Parser {
                 } else {
                     true // fallback: assume it's a key (old behavior)
                 }
+            }
+            TokenKind::LeftBracket => {
+                // Computed key `[expr]: value` vs array expression `[1, 2]`
+                let mut depth = 0usize;
+                let mut pos = self.pos;
+                while pos < self.tokens.len() {
+                    match self.tokens[pos].kind {
+                        TokenKind::LeftBracket => depth += 1,
+                        TokenKind::RightBracket => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return pos + 1 < self.tokens.len()
+                                    && matches!(
+                                        self.tokens[pos + 1].kind,
+                                        TokenKind::Colon
+                                            | TokenKind::ColonPlus
+                                            | TokenKind::ColonBang
+                                    );
+                            }
+                        }
+                        _ => {}
+                    }
+                    pos += 1;
+                }
+                false
+            }
+            TokenKind::Dot => {
+                // Spread inside object body: `...expr`
+                self.pos + 2 < self.tokens.len()
+                    && self.tokens[self.pos + 1].kind == TokenKind::Dot
+                    && self.tokens[self.pos + 2].kind == TokenKind::Dot
             }
             _ => false,
         }
@@ -946,8 +1035,8 @@ impl Parser {
         // Parse the key
         let key = self.parse_key()?;
 
-        // Check for block syntax: `name { ... }`
-        if let Key::Ident(name) = &key {
+        // Check for block syntax: `name { ... }` or `"quoted.key" { ... }`
+        if let Key::Ident(name) | Key::String(name) = &key {
             if self.check(&TokenKind::LeftBrace) {
                 let name = name.clone();
                 self.advance();
@@ -1062,15 +1151,21 @@ impl Parser {
         result
     }
 
-    /// Parse conditional expression: `a ? b : c`
+    /// Parse conditional expression: `a ? b : c` (supports multi-line `?` / `:`)
     fn parse_conditional(&mut self) -> HoneResult<Expr> {
         let start_loc = self.current_location();
         let condition = self.parse_or()?;
 
-        if self.check(&TokenKind::Question) {
+        if self.check(&TokenKind::Question)
+            || (self.check(&TokenKind::Newline) && self.next_non_newline_is(&TokenKind::Question))
+        {
+            self.skip_newlines();
             self.advance();
+            self.skip_newlines();
             let then_branch = self.parse_expr()?;
+            self.skip_newlines();
             self.expect(&TokenKind::Colon)?;
+            self.skip_newlines();
             let else_branch = self.parse_expr()?;
             let end_loc = else_branch.location().clone();
 
@@ -1328,33 +1423,57 @@ impl Parser {
                     });
                 }
                 TokenKind::Dot => {
-                    // Member access - convert to path expression
+                    // Member access: keep Expr::Path for simple ident chains, use Expr::FieldAccess
+                    // for member access on arbitrary expressions (arr[0].name, fn().host, (a ?? {}).b).
                     let start_loc = expr.location().clone();
-                    let mut parts = match expr {
-                        Expr::Ident(name, _) => vec![PathPart::Ident(name)],
-                        Expr::Path(path) => path.parts,
-                        _ => {
-                            // Create a path from a more complex expression
-                            // This is a simplification - full impl would need more work
-                            return Err(HoneError::unexpected_token(
-                                self.source.clone(),
-                                &self.current_location(),
-                                "identifier",
-                                ".",
-                                "member access requires an identifier base",
-                            ));
+                    match expr {
+                        Expr::Ident(name, _) => {
+                            let mut parts = vec![PathPart::Ident(name)];
+                            while self.check(&TokenKind::Dot) {
+                                self.advance();
+                                let member = self.expect_member_name("member name")?;
+                                parts.push(PathPart::Ident(member));
+                            }
+                            let end_loc = self.previous_location();
+                            expr = Expr::Path(PathExpr {
+                                parts,
+                                location: start_loc.span_to(&end_loc),
+                            });
                         }
-                    };
-
-                    while self.check(&TokenKind::Dot) {
-                        self.advance();
-                        let name = self.expect_ident("member name")?;
-                        parts.push(PathPart::Ident(name));
+                        Expr::Path(mut path) => {
+                            while self.check(&TokenKind::Dot) {
+                                self.advance();
+                                let member = self.expect_member_name("member name")?;
+                                path.parts.push(PathPart::Ident(member));
+                            }
+                            let end_loc = self.previous_location();
+                            path.location = start_loc.span_to(&end_loc);
+                            expr = Expr::Path(path);
+                        }
+                        other => {
+                            self.advance(); // .
+                            let field = self.expect_member_name("member name")?;
+                            let end_loc = self.previous_location();
+                            expr = Expr::FieldAccess(FieldAccessExpr {
+                                base: Box::new(other),
+                                field,
+                                optional: false,
+                                location: start_loc.span_to(&end_loc),
+                            });
+                        }
                     }
-
+                }
+                TokenKind::Question if self.peek_is(&TokenKind::Dot) => {
+                    // Optional chaining: `expr?.field` (returns null if base is null)
+                    let start_loc = expr.location().clone();
+                    self.advance(); // ?
+                    self.advance(); // .
+                    let field = self.expect_member_name("member name")?;
                     let end_loc = self.previous_location();
-                    expr = Expr::Path(PathExpr {
-                        parts,
+                    expr = Expr::FieldAccess(FieldAccessExpr {
+                        base: Box::new(expr),
+                        field,
+                        optional: true,
                         location: start_loc.span_to(&end_loc),
                     });
                 }
@@ -1490,6 +1609,14 @@ impl Parser {
             }
         }
 
+        let is_triple = self
+            .source
+            .get(start_loc.offset..)
+            .is_some_and(|s| s.starts_with("\"\"\""));
+        if is_triple && parts.len() > 1 {
+            dedent_triple_string_parts(&mut parts);
+        }
+
         let end_loc = self.previous_location();
         Ok(StringExpr {
             parts,
@@ -1616,6 +1743,16 @@ impl Parser {
         }
     }
 
+    /// Check if the next non-newline token matches expected kind
+    fn next_non_newline_is(&self, kind: &TokenKind) -> bool {
+        let mut i = self.pos;
+        while i < self.tokens.len() && self.tokens[i].kind == TokenKind::Newline {
+            i += 1;
+        }
+        i < self.tokens.len()
+            && std::mem::discriminant(&self.tokens[i].kind) == std::mem::discriminant(kind)
+    }
+
     /// Advance to next token
     fn advance(&mut self) {
         if !self.is_at_end() {
@@ -1651,6 +1788,96 @@ impl Parser {
         }
     }
 
+    /// Expect a member/field name after `.` or `?.` (accepts identifiers and keywords like `.type`, `.from`, `.schema`)
+    fn expect_member_name(&mut self, context: &str) -> HoneResult<String> {
+        if let TokenKind::Ident(name) = &self.current().kind {
+            let name = name.clone();
+            self.advance();
+            Ok(name)
+        } else if let Some(kw) = self.current().kind.keyword_str() {
+            self.advance();
+            Ok(kw.to_string())
+        } else {
+            Err(self.error_unexpected(context))
+        }
+    }
+}
+
+/// Strip common leading indentation from interpolated triple-quoted string parts,
+/// matching the behavior of non-interpolated triple-quoted strings in the lexer.
+fn dedent_triple_string_parts(parts: &mut [StringPart]) {
+    let mut min_indent = usize::MAX;
+    let mut at_line_start = true;
+
+    for pi in 0..parts.len() {
+        match &parts[pi] {
+            StringPart::Literal(s) => {
+                let segs: Vec<&str> = s.split('\n').collect();
+                for (si, seg) in segs.iter().enumerate() {
+                    if si > 0 {
+                        at_line_start = true;
+                    }
+                    if at_line_start {
+                        let followed_by_interp = si == segs.len() - 1
+                            && pi + 1 < parts.len()
+                            && matches!(parts[pi + 1], StringPart::Interpolation(_));
+                        if !seg.trim().is_empty() || followed_by_interp {
+                            let indent = seg.len() - seg.trim_start().len();
+                            min_indent = min_indent.min(indent);
+                        }
+                        at_line_start = false;
+                    }
+                }
+            }
+            StringPart::Interpolation(_) => {
+                if at_line_start {
+                    min_indent = 0;
+                    at_line_start = false;
+                }
+            }
+        }
+    }
+
+    if min_indent == usize::MAX || min_indent == 0 {
+        return;
+    }
+
+    let mut at_line_start = true;
+    for part in parts.iter_mut() {
+        match part {
+            StringPart::Literal(s) => {
+                let mut out = String::with_capacity(s.len());
+                for (si, seg) in s.split('\n').enumerate() {
+                    if si > 0 {
+                        out.push('\n');
+                        at_line_start = true;
+                    }
+                    if at_line_start {
+                        let stripped = if seg.len() >= min_indent
+                            && seg.as_bytes()[..min_indent]
+                                .iter()
+                                .all(|b| b.is_ascii_whitespace())
+                        {
+                            &seg[min_indent..]
+                        } else {
+                            seg.trim_start()
+                        };
+                        out.push_str(stripped);
+                        at_line_start = false;
+                    } else {
+                        out.push_str(seg);
+                    }
+                }
+                *s = out;
+            }
+            StringPart::Interpolation(_) => {
+                at_line_start = false;
+            }
+        }
+    }
+}
+
+impl Parser {
     /// Create an "unexpected token" error
     fn error_unexpected(&self, expected: &str) -> HoneError {
         HoneError::unexpected_token(

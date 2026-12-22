@@ -6,15 +6,16 @@
 //! 3. Handle `import` statements (inject exports into scope)
 //! 4. Handle `from` inheritance (overlay on parent output)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 
 use crate::errors::{HoneError, HoneResult, Warning};
-use crate::evaluator::{merge_values, Evaluator, LocationMap, MergeStrategy, Value};
+use crate::evaluator::{CapturedEnv, Evaluator, LocationMap, UserFunction, Value};
 use crate::lexer::token::SourceLocation;
-use crate::parser::ast::{File, ImportKind, PreambleItem};
+use crate::parser::ast::{BodyItem, File, ImportKind, PreambleItem};
 use crate::resolver::ImportResolver;
 use crate::typechecker::{Type, TypeChecker};
 
@@ -35,7 +36,20 @@ pub struct CompiledFile {
 #[derive(Debug, Clone)]
 pub struct FnExportDef {
     pub params: Vec<String>,
+    pub prelude: Vec<BodyItem>,
     pub body: crate::parser::ast::Expr,
+    pub env: Option<Arc<CapturedEnv>>,
+}
+
+impl FnExportDef {
+    fn to_user_function(&self) -> UserFunction {
+        UserFunction {
+            params: self.params.clone(),
+            prelude: self.prelude.clone(),
+            body: self.body.clone(),
+            env: self.env.clone(),
+        }
+    }
 }
 
 /// Result of evaluating a file for exports
@@ -140,13 +154,21 @@ impl Compiler {
         let location_map = evaluator.location_map().clone();
 
         // Type check against use statements if any (no imports for stdin)
-        self.validate_against_schemas(&ast, &value, source, &[], &unchecked_paths, &location_map)?;
+        self.validate_against_schemas(
+            &ast.preamble,
+            &ast,
+            &value,
+            source,
+            None,
+            &unchecked_paths,
+            &location_map,
+        )?;
 
         // Check policies
         if !self.ignore_policies {
             self.check_policies(
                 &mut evaluator,
-                &ast,
+                &ast.preamble,
                 &value,
                 source,
                 std::path::Path::new("<stdin>"),
@@ -154,6 +176,137 @@ impl Compiler {
         }
 
         Ok(value)
+    }
+
+    /// Compile source code directly (for stdin/inline input) returning all documents
+    pub fn compile_source_multi(
+        &mut self,
+        source: &str,
+    ) -> HoneResult<Vec<(Option<String>, Value)>> {
+        let mut lexer = crate::Lexer::new(source, None);
+        let tokens = lexer.tokenize()?;
+
+        let mut parser = crate::Parser::new(tokens, source, None);
+        let ast = parser.parse()?;
+
+        let mut evaluator = Evaluator::new(source);
+        evaluator.set_allow_env(self.allow_env);
+        if !self.variants.is_empty() {
+            evaluator.set_variant_selections(self.variants.clone());
+        }
+        if let Some(ref args) = self.args {
+            evaluator.define("args", args.clone());
+        }
+
+        let main = evaluator.evaluate_with_base(&ast, None)?;
+        let main_unchecked = evaluator.unchecked_paths().clone();
+        let main_locs = evaluator.location_map().clone();
+
+        for path in &main_unchecked {
+            self.warnings.push(Warning {
+                message: format!("@unchecked used at {}", path),
+                file: None,
+                line: 0,
+                column: 0,
+            });
+        }
+
+        self.validate_against_schemas(
+            &ast.preamble,
+            &ast,
+            &main,
+            source,
+            None,
+            &main_unchecked,
+            &main_locs,
+        )?;
+
+        if !self.ignore_policies && (ast.documents.is_empty() || !main.is_empty_object()) {
+            self.check_policies(
+                &mut evaluator,
+                &ast.preamble,
+                &main,
+                source,
+                std::path::Path::new("<stdin>"),
+            )?;
+        }
+
+        let mut documents = vec![(None, main)];
+
+        for doc in &ast.documents {
+            let fn_snap = evaluator.snapshot_functions();
+            evaluator.push_scope();
+            let doc_res = evaluator.evaluate_sub_document(doc, None);
+            evaluator.pop_scope();
+            evaluator.restore_functions(fn_snap);
+
+            let (doc_val, doc_locs, doc_unchecked) = doc_res?;
+            for path in &doc_unchecked {
+                self.warnings.push(Warning {
+                    message: format!("@unchecked used at {}", path),
+                    file: None,
+                    line: 0,
+                    column: 0,
+                });
+            }
+
+            self.validate_against_schemas(
+                &doc.preamble,
+                &ast,
+                &doc_val,
+                source,
+                None,
+                &doc_unchecked,
+                &doc_locs,
+            )?;
+
+            if !self.ignore_policies {
+                self.check_policies(
+                    &mut evaluator,
+                    &ast.preamble,
+                    &doc_val,
+                    source,
+                    std::path::Path::new("<stdin>"),
+                )?;
+                self.check_policies(
+                    &mut evaluator,
+                    &doc.preamble,
+                    &doc_val,
+                    source,
+                    std::path::Path::new("<stdin>"),
+                )?;
+            }
+
+            documents.push((doc.name.clone(), doc_val));
+        }
+
+        Ok(documents)
+    }
+
+    /// Compile a file using an in-memory source override while resolving `from` and `import`
+    /// dependencies from disk relative to `path`. Used by LSP and `hone diff --base/--since`.
+    pub fn compile_file_with_override(
+        &mut self,
+        path: impl AsRef<Path>,
+        source: &str,
+    ) -> HoneResult<Value> {
+        let canonical = self.resolver.resolve_with_source(path, source)?;
+
+        let order: Vec<PathBuf> = self
+            .resolver
+            .topological_order(&canonical)?
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+
+        for file_path in order {
+            self.compile_file_by_path(&file_path)?;
+        }
+
+        self.compiled
+            .get(&canonical)
+            .map(|c| c.value.clone())
+            .ok_or_else(|| HoneError::io_error("compilation produced no output".to_string()))
     }
 
     /// Compile a file and all its dependencies
@@ -219,7 +372,7 @@ impl Compiler {
             }
         }
 
-        // For the root file, set up the evaluator and call evaluate_multi
+        // For the root file, set up the evaluator and evaluate main + sub-documents
         let resolved = self.resolver.get(&canonical).ok_or_else(|| {
             HoneError::io_error(format!("file not resolved: {}", canonical.display()))
         })?;
@@ -227,7 +380,6 @@ impl Compiler {
         let source = resolved.source.clone();
         let ast = resolved.ast.clone();
         let from_path = resolved.from_path.clone();
-        let import_paths = resolved.import_paths.clone();
 
         // Create evaluator with full configuration
         let mut evaluator = Evaluator::new(&source);
@@ -238,31 +390,41 @@ impl Compiler {
         if let Some(ref args) = self.args {
             evaluator.define("args", args.clone());
         }
-        self.inject_imports(&mut evaluator, &ast, &import_paths)?;
+        self.inject_imports_from_preamble(&mut evaluator, &ast.preamble, &canonical, &source)?;
 
-        // Get base value from `from` if present
+        // Get base value from `from` if present, and bind alias if `from "..." as alias` was used
         let base_value = if let Some(ref from) = from_path {
-            self.compiled.get(from).map(|c| c.value.clone())
+            let base = self.compiled.get(from).map(|c| c.value.clone());
+            if let Some(ref val) = base {
+                for item in &ast.preamble {
+                    if let PreambleItem::From(from_stmt) = item {
+                        if let Some(ref alias) = from_stmt.alias {
+                            evaluator.add_import(alias, val.clone());
+                        }
+                    }
+                }
+            }
+            base
         } else {
             None
         };
 
-        // Evaluate as multi-document
-        let mut documents = evaluator.evaluate_multi(&ast)?;
+        // Evaluate main document (with base applied directly so !: and +: work)
+        let main_value = evaluator.evaluate_with_base(&ast, base_value)?;
+        let main_unchecked = evaluator.unchecked_paths().clone();
+        let main_location_map = if let Some(ref from) = from_path {
+            let mut map = self
+                .compiled
+                .get(from)
+                .map(|c| c.location_map.clone())
+                .unwrap_or_default();
+            map.extend(evaluator.location_map().clone());
+            map
+        } else {
+            evaluator.location_map().clone()
+        };
 
-        // Merge main document with base if present
-        if let Some(base) = base_value {
-            if let Some((_, ref mut main_value)) = documents.first_mut() {
-                *main_value = merge_values(base, main_value.clone(), MergeStrategy::Normal);
-            }
-        }
-
-        // Get unchecked paths and location map from evaluator
-        let unchecked_paths = evaluator.unchecked_paths().clone();
-        let location_map = evaluator.location_map().clone();
-
-        // Generate warnings for unchecked paths
-        for path_str in &unchecked_paths {
+        for path_str in &main_unchecked {
             self.warnings.push(Warning {
                 message: format!("type check skipped for '{}' (@unchecked)", path_str),
                 file: Some(canonical.clone()),
@@ -271,23 +433,122 @@ impl Compiler {
             });
         }
 
-        // Type check the main document against use statements
-        if let Some((_, ref main_value)) = documents.first() {
-            self.validate_against_schemas(
-                &ast,
-                main_value,
+        // Type check the main document against its own `use` statements
+        self.validate_against_schemas(
+            &ast.preamble,
+            &ast,
+            &main_value,
+            &source,
+            Some(&canonical),
+            &main_unchecked,
+            &main_location_map,
+        )?;
+
+        // Check main document policies (skip empty unnamed header doc when named docs exist)
+        if !self.ignore_policies && (ast.documents.is_empty() || !main_value.is_empty_object()) {
+            self.check_policies(
+                &mut evaluator,
+                &ast.preamble,
+                &main_value,
                 &source,
-                &import_paths,
-                &unchecked_paths,
-                &location_map,
+                &canonical,
             )?;
         }
 
-        // Check policies against each document
-        if !self.ignore_policies {
-            for (_, ref doc_value) in &documents {
-                self.check_policies(&mut evaluator, &ast, doc_value, &source, &canonical)?;
+        let mut documents = vec![(None, main_value)];
+
+        // Evaluate each sub-document with its own imports, `from` base, `use` schemas, and policies
+        for doc in &ast.documents {
+            let fn_snap = evaluator.snapshot_functions();
+            evaluator.push_scope();
+
+            let doc_eval =
+                (|| -> HoneResult<(Value, LocationMap, HashSet<String>, Option<PathBuf>)> {
+                    self.inject_imports_from_preamble(
+                        &mut evaluator,
+                        &doc.preamble,
+                        &canonical,
+                        &source,
+                    )?;
+
+                    let mut doc_from_path = None;
+                    let mut doc_base_value = None;
+                    for item in &doc.preamble {
+                        if let PreambleItem::From(from_stmt) = item {
+                            let resolved_from = self
+                                .resolver
+                                .resolve_relative(&canonical, &from_stmt.path)?;
+                            if let Some(compiled) = self.compiled.get(&resolved_from) {
+                                if let Some(ref alias) = from_stmt.alias {
+                                    evaluator.add_import(alias, compiled.value.clone());
+                                }
+                                doc_base_value = Some(compiled.value.clone());
+                            }
+                            doc_from_path = Some(resolved_from);
+                        }
+                    }
+
+                    let (val, locs, unchecked) =
+                        evaluator.evaluate_sub_document(doc, doc_base_value)?;
+                    Ok((val, locs, unchecked, doc_from_path))
+                })();
+
+            evaluator.pop_scope();
+            evaluator.restore_functions(fn_snap);
+
+            let (doc_value, doc_locs, doc_unchecked, doc_from_path) = doc_eval?;
+
+            let final_doc_locs = if let Some(ref from) = doc_from_path {
+                let mut map = self
+                    .compiled
+                    .get(from)
+                    .map(|c| c.location_map.clone())
+                    .unwrap_or_default();
+                map.extend(doc_locs);
+                map
+            } else {
+                doc_locs
+            };
+
+            for path_str in &doc_unchecked {
+                self.warnings.push(Warning {
+                    message: format!("type check skipped for '{}' (@unchecked)", path_str),
+                    file: Some(canonical.clone()),
+                    line: 0,
+                    column: 0,
+                });
             }
+
+            // Validate sub-document against its own `use` statements
+            self.validate_against_schemas(
+                &doc.preamble,
+                &ast,
+                &doc_value,
+                &source,
+                Some(&canonical),
+                &doc_unchecked,
+                &final_doc_locs,
+            )?;
+
+            // Check root-level and sub-document policies against this document
+            if !self.ignore_policies {
+                self.check_policies(
+                    &mut evaluator,
+                    &ast.preamble,
+                    &doc_value,
+                    &source,
+                    &canonical,
+                )?;
+                self.check_policies(
+                    &mut evaluator,
+                    &doc.preamble,
+                    &doc_value,
+                    &source,
+                    &canonical,
+                )?;
+            }
+
+            documents.push((doc.name.clone(), doc_value));
         }
 
         Ok(documents)
@@ -330,7 +591,6 @@ impl Compiler {
         let source = resolved.source.clone();
         let ast = resolved.ast.clone();
         let from_path = resolved.from_path.clone();
-        let import_paths = resolved.import_paths.clone();
 
         // Create evaluator
         let mut evaluator = Evaluator::new(&source);
@@ -344,18 +604,28 @@ impl Compiler {
             evaluator.define("args", args.clone());
         }
 
-        // Inject imports into scope (use already-resolved paths from resolver)
-        self.inject_imports(&mut evaluator, &ast, &import_paths)?;
+        // Inject imports into scope
+        self.inject_imports_from_preamble(&mut evaluator, &ast.preamble, file_path, &source)?;
 
-        // Get base value from `from` if present
+        // Get base value from `from` if present, and bind `from "..." as alias` if specified
         let base_value = if let Some(ref from) = from_path {
-            self.compiled.get(from).map(|c| c.value.clone())
+            let base = self.compiled.get(from).map(|c| c.value.clone());
+            if let Some(ref val) = base {
+                for item in &ast.preamble {
+                    if let PreambleItem::From(from_stmt) = item {
+                        if let Some(ref alias) = from_stmt.alias {
+                            evaluator.add_import(alias, val.clone());
+                        }
+                    }
+                }
+            }
+            base
         } else {
             None
         };
 
-        // Evaluate the file
-        let eval_result = self.evaluate_with_exports(&mut evaluator, &ast)?;
+        // Evaluate the file directly on top of base so `!:` and `+:` work across `from`
+        let eval_result = self.evaluate_with_exports(&mut evaluator, &ast, base_value)?;
 
         // Get unchecked paths from evaluator
         let unchecked_paths = evaluator.unchecked_paths().clone();
@@ -373,12 +643,7 @@ impl Compiler {
             eval_result.location_map.clone()
         };
 
-        // Merge with base if present
-        let final_value = if let Some(base) = base_value {
-            merge_values(base, eval_result.value, MergeStrategy::Normal)
-        } else {
-            eval_result.value
-        };
+        let final_value = eval_result.value;
 
         // Generate warnings for unchecked paths
         for path in &unchecked_paths {
@@ -392,17 +657,24 @@ impl Compiler {
 
         // Type check against use statements if any
         self.validate_against_schemas(
+            &ast.preamble,
             &ast,
             &final_value,
             &source,
-            &import_paths,
+            Some(file_path),
             &unchecked_paths,
             &final_location_map,
         )?;
 
         // Check policies
         if !self.ignore_policies {
-            self.check_policies(&mut evaluator, &ast, &final_value, &source, file_path)?;
+            self.check_policies(
+                &mut evaluator,
+                &ast.preamble,
+                &final_value,
+                &source,
+                file_path,
+            )?;
         }
 
         // Cache result
@@ -419,35 +691,28 @@ impl Compiler {
         Ok(())
     }
 
-    /// Inject imported values into the evaluator's scope
-    fn inject_imports(
+    /// Inject imported values and functions from a preamble into the evaluator's scope
+    fn inject_imports_from_preamble(
         &self,
         evaluator: &mut Evaluator,
-        ast: &File,
-        resolved_import_paths: &[PathBuf],
+        preamble: &[PreambleItem],
+        current_file: &Path,
+        source: &str,
     ) -> HoneResult<()> {
-        // Import paths in resolved_import_paths are ordered to match the import
-        // statements in the AST preamble (by counting PreambleItem::Import items).
-        for (idx, item) in ast.preamble.iter().enumerate() {
+        for item in preamble {
             if let PreambleItem::Import(import) = item {
-                // Get the resolved path for this import (by index in import_paths)
-                let import_path = resolved_import_paths.get(
-                    ast.preamble
-                        .iter()
-                        .take(idx + 1)
-                        .filter(|p| matches!(p, PreambleItem::Import(_)))
-                        .count()
-                        - 1,
-                );
-
-                let import_path = match import_path {
-                    Some(p) => p,
-                    None => continue,
+                let path_expr = match &import.kind {
+                    ImportKind::Whole { path, .. } => path,
+                    ImportKind::Named { path, .. } => path,
+                };
+                let import_path = match self.resolver.resolve_relative(current_file, path_expr) {
+                    Ok(p) => p,
+                    Err(_) => continue,
                 };
 
                 match &import.kind {
                     ImportKind::Whole { alias, .. } => {
-                        if let Some(compiled) = self.compiled.get(import_path) {
+                        if let Some(compiled) = self.compiled.get(&import_path) {
                             // Get alias name
                             let alias_name = alias.clone().unwrap_or_else(|| {
                                 import_path
@@ -471,39 +736,87 @@ impl Compiler {
                             }
 
                             evaluator.add_import(&alias_name, Value::Object(exports_obj));
+
+                            // Also expose exported functions under `alias.fn_name(...)`
+                            if !compiled.fn_exports.is_empty() {
+                                let mod_fns: HashMap<String, UserFunction> = compiled
+                                    .fn_exports
+                                    .iter()
+                                    .map(|(name, def)| (name.clone(), def.to_user_function()))
+                                    .collect();
+                                evaluator.register_module_functions(&alias_name, mod_fns);
+                            }
                         }
                     }
                     ImportKind::Named { names, .. } => {
-                        if let Some(compiled) = self.compiled.get(import_path) {
+                        if let Some(compiled) = self.compiled.get(&import_path) {
                             for name_import in names {
                                 let local_name =
                                     name_import.alias.as_ref().unwrap_or(&name_import.name);
 
                                 // Check if it's a function export first
                                 if let Some(fn_def) = compiled.fn_exports.get(&name_import.name) {
-                                    evaluator.register_user_function(
+                                    evaluator.register_user_function_full(
                                         local_name.clone(),
-                                        fn_def.params.clone(),
-                                        fn_def.body.clone(),
+                                        fn_def.to_user_function(),
                                     );
                                     continue;
                                 }
 
                                 // Look for the name in exports first, then in output
-                                let value = compiled
-                                    .exports
-                                    .get(&name_import.name)
-                                    .cloned()
-                                    .or_else(|| {
-                                        if let Value::Object(ref obj) = compiled.value {
-                                            obj.get(&name_import.name).cloned()
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .unwrap_or(Value::Null);
+                                let found_value =
+                                    compiled.exports.get(&name_import.name).cloned().or_else(
+                                        || {
+                                            if let Value::Object(ref obj) = compiled.value {
+                                                obj.get(&name_import.name).cloned()
+                                            } else {
+                                                None
+                                            }
+                                        },
+                                    );
 
-                                evaluator.define(local_name, value);
+                                if let Some(value) = found_value {
+                                    evaluator.define(local_name, value);
+                                } else {
+                                    // Check if the imported name is a schema or type alias (valid compile-time symbol)
+                                    let is_type_or_schema =
+                                        self.resolver.get(&import_path).is_some_and(|r| {
+                                            r.ast.preamble.iter().any(|p| match p {
+                                                PreambleItem::Schema(s) => {
+                                                    s.name == name_import.name
+                                                }
+                                                PreambleItem::TypeAlias(t) => {
+                                                    t.name == name_import.name
+                                                }
+                                                _ => false,
+                                            })
+                                        });
+                                    if !is_type_or_schema {
+                                        let mut available: Vec<String> = compiled
+                                            .exports
+                                            .keys()
+                                            .chain(compiled.fn_exports.keys())
+                                            .cloned()
+                                            .collect();
+                                        if let Value::Object(ref obj) = compiled.value {
+                                            for k in obj.keys() {
+                                                if !available.contains(k) {
+                                                    available.push(k.clone());
+                                                }
+                                            }
+                                        }
+                                        let help = crate::errors::undefined_variable_help(
+                                            &name_import.name,
+                                            &available,
+                                        );
+                                        return Err(HoneError::undefined_variable(
+                                            source.to_string(),
+                                            &name_import.location,
+                                            &name_import.name,
+                                            help,
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -513,19 +826,22 @@ impl Compiler {
         Ok(())
     }
 
-    /// Validate output against schemas specified by `use` statements
+    /// Validate output against schemas specified by `use` statements in `use_preamble`.
+    /// Collects schemas and type aliases transitively across the full dependency closure
+    /// in dependency-first topological order.
+    #[allow(clippy::too_many_arguments)]
     fn validate_against_schemas(
         &self,
-        ast: &File,
+        use_preamble: &[PreambleItem],
+        root_ast: &File,
         value: &Value,
         source: &str,
-        import_paths: &[PathBuf],
-        unchecked_paths: &std::collections::HashSet<String>,
+        current_file: Option<&Path>,
+        unchecked_paths: &HashSet<String>,
         location_map: &LocationMap,
     ) -> HoneResult<()> {
         // Collect use statements
-        let use_statements: Vec<_> = ast
-            .preamble
+        let use_statements: Vec<_> = use_preamble
             .iter()
             .filter_map(|item| {
                 if let PreambleItem::Use(use_stmt) = item {
@@ -541,16 +857,33 @@ impl Compiler {
             return Ok(());
         }
 
-        // Create type checker and collect schemas from current file
         let mut checker = TypeChecker::new(source.to_string());
         checker.set_unchecked_paths(unchecked_paths.clone());
-        checker.collect_schemas(ast)?;
 
-        // Also collect schemas from all imported files
-        for import_path in import_paths {
-            if let Some(resolved) = self.resolver.get(import_path) {
-                checker.collect_schemas(&resolved.ast)?;
+        // Supply file sources so cross-file LocationMap entries render their true file source
+        let file_sources: HashMap<PathBuf, String> = self
+            .resolver
+            .files()
+            .map(|r| (r.path.clone(), r.source.clone()))
+            .collect();
+        checker.set_file_sources(file_sources);
+
+        // Collect schemas/type aliases from transitive dependencies in topological order FIRST
+        // so imported type aliases are available when compiling schemas in downstream files.
+        if let Some(file_path) = current_file {
+            if let Ok(order) = self.resolver.topological_order(file_path) {
+                for resolved in order {
+                    if resolved.path != file_path {
+                        checker.collect_schemas(&resolved.ast)?;
+                    }
+                }
             }
+        }
+
+        // Collect schemas/type aliases from root file preamble, then sub-doc preamble if different
+        checker.collect_schemas(root_ast)?;
+        if !std::ptr::eq(use_preamble.as_ptr(), root_ast.preamble.as_ptr()) {
+            checker.collect_schemas_from_preamble(use_preamble)?;
         }
 
         // Validate against each schema in use statements
@@ -612,15 +945,14 @@ impl Compiler {
     fn check_policies(
         &mut self,
         evaluator: &mut Evaluator,
-        ast: &File,
+        preamble: &[PreambleItem],
         value: &Value,
         source: &str,
         file_path: &Path,
     ) -> HoneResult<()> {
         use crate::parser::ast::PolicyLevel;
 
-        let policies: Vec<_> = ast
-            .preamble
+        let policies: Vec<_> = preamble
             .iter()
             .filter_map(|item| {
                 if let PreambleItem::Policy(p) = item {
@@ -681,6 +1013,7 @@ impl Compiler {
         &self,
         evaluator: &mut Evaluator,
         ast: &File,
+        base_value: Option<Value>,
     ) -> HoneResult<EvalExports> {
         // Collect export names from let bindings
         let export_names: Vec<String> = ast
@@ -695,7 +1028,14 @@ impl Compiler {
             })
             .collect();
 
-        // Collect fn export definitions
+        // Evaluate the file (seeding base_value if inheriting via `from`)
+        let value = evaluator.evaluate_with_base(ast, base_value)?;
+
+        // Capture the module's lexical environment so exported functions see their defining
+        // module's `let` bindings, imports, helper `fn`s, and source text.
+        let captured_env = Arc::new(evaluator.export_captured_env());
+
+        // Collect fn export definitions bound to this module's captured lexical environment
         let fn_defs: HashMap<String, FnExportDef> = ast
             .preamble
             .iter()
@@ -705,7 +1045,9 @@ impl Compiler {
                         fn_def.name.clone(),
                         FnExportDef {
                             params: fn_def.params.clone(),
+                            prelude: fn_def.prelude.clone(),
                             body: fn_def.body.clone(),
+                            env: Some(Arc::clone(&captured_env)),
                         },
                     ))
                 } else {
@@ -713,9 +1055,6 @@ impl Compiler {
                 }
             })
             .collect();
-
-        // Evaluate the file normally
-        let value = evaluator.evaluate(ast)?;
 
         // Extract location map
         let location_map = evaluator.location_map().clone();

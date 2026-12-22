@@ -134,6 +134,52 @@ impl ImportResolver {
         Ok(self.cache.get(&path).unwrap())
     }
 
+    /// Resolve a file using in-memory `source` while resolving all of its `from`/`import`
+    /// dependencies from disk relative to `path`. Used by LSP and `hone diff --base/--since`.
+    pub fn resolve_with_source(
+        &mut self,
+        path: impl AsRef<Path>,
+        source: impl Into<String>,
+    ) -> HoneResult<PathBuf> {
+        let raw_path = path.as_ref();
+        let canonical = raw_path
+            .canonicalize()
+            .unwrap_or_else(|_| normalize_path(raw_path));
+        let source = source.into();
+
+        // Parse the provided in-memory source
+        let mut lexer = Lexer::new(&source, Some(canonical.clone()));
+        let tokens = lexer.tokenize()?;
+        let mut parser = Parser::new(tokens, &source, Some(canonical.clone()));
+        let ast = parser.parse()?;
+
+        let (from_path, import_paths) = self.extract_dependencies(&ast, &canonical)?;
+
+        // Mark this file as in-progress so circular references back to it are caught
+        self.resolution_stack.push(canonical.clone());
+        let res = (|| -> HoneResult<()> {
+            if let Some(ref from) = from_path {
+                self.resolve(from)?;
+            }
+            for import in &import_paths {
+                self.resolve(import)?;
+            }
+            Ok(())
+        })();
+        self.resolution_stack.pop();
+        res?;
+
+        let resolved = ResolvedFile {
+            path: canonical.clone(),
+            ast,
+            source,
+            from_path,
+            import_paths,
+        };
+        self.cache.insert(canonical.clone(), resolved);
+        Ok(canonical)
+    }
+
     /// Resolve a file from source string (for testing or embedded sources)
     pub fn resolve_source(
         &mut self,
@@ -178,6 +224,17 @@ impl ImportResolver {
     /// Get all resolved files
     pub fn files(&self) -> impl Iterator<Item = &ResolvedFile> {
         self.cache.values()
+    }
+
+    /// Resolve a `StringExpr` path relative to `current_file`
+    pub fn resolve_relative(
+        &self,
+        current_file: &Path,
+        path_expr: &crate::parser::ast::StringExpr,
+    ) -> HoneResult<PathBuf> {
+        let parent_dir = current_file.parent().unwrap_or(Path::new("."));
+        let path_str = self.string_expr_to_string(path_expr)?;
+        self.resolve_path_string(&path_str, parent_dir, &path_expr.location)
     }
 
     /// Get topologically sorted files (dependencies first)
