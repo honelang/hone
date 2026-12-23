@@ -1,9 +1,10 @@
 # Kubernetes networking schemas (auto-generated)
 #
-# Generated from kubernetes-json-schema v1.30.
+# Generated from kubernetes/kubernetes v1.30.0 (OpenAPI v3).
 # Do not edit manually -- regenerate with scripts/generate-k8s-schemas.py
 
 import "./_meta.hone" as meta
+import "./_types.hone" as types
 
 schema Ingress {
   apiVersion?: string
@@ -17,8 +18,8 @@ schema Ingress {
 schema IngressSpec {
   defaultBackend?: IngressBackend
   ingressClassName?: string
-  rules?: array # IngressRule
-  tls?: array # IngressTLS
+  rules?: array<IngressRule>
+  tls?: array<IngressTLS>
   ...
 }
 
@@ -29,7 +30,7 @@ schema IngressRule {
 }
 
 schema HTTPIngressRuleValue {
-  paths: array # HTTPIngressPath
+  paths: array<HTTPIngressPath>
   ...
 }
 
@@ -59,7 +60,7 @@ schema ServiceBackendPort {
 }
 
 schema IngressTLS {
-  hosts?: array # string
+  hosts?: array<string>
   secretName?: string
   ...
 }
@@ -73,22 +74,22 @@ schema NetworkPolicy {
 }
 
 schema NetworkPolicySpec {
-  egress?: array # NetworkPolicyEgressRule
-  ingress?: array # NetworkPolicyIngressRule
+  egress?: array<NetworkPolicyEgressRule>
+  ingress?: array<NetworkPolicyIngressRule>
   podSelector: LabelSelector
-  policyTypes?: array # string
+  policyTypes?: array<string>
   ...
 }
 
 schema NetworkPolicyIngressRule {
-  "from"?: array # NetworkPolicyPeer
-  ports?: array # NetworkPolicyPort
+  "from"?: array<NetworkPolicyPeer>
+  ports?: array<NetworkPolicyPort>
   ...
 }
 
 schema NetworkPolicyEgressRule {
-  ports?: array # NetworkPolicyPort
-  to?: array # NetworkPolicyPeer
+  ports?: array<NetworkPolicyPort>
+  to?: array<NetworkPolicyPeer>
   ...
 }
 

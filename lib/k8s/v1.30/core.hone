@@ -1,40 +1,41 @@
 # Kubernetes core schemas (auto-generated)
 #
-# Generated from kubernetes-json-schema v1.30.
+# Generated from kubernetes/kubernetes v1.30.0 (OpenAPI v3).
 # Do not edit manually -- regenerate with scripts/generate-k8s-schemas.py
 
 import "./_meta.hone" as meta
+import "./_types.hone" as types
 
 schema PodSpec {
   activeDeadlineSeconds?: int
   affinity?: object
   automountServiceAccountToken?: bool
-  containers: array # Container
+  containers: array<Container>
   dnsConfig?: object
   dnsPolicy?: string
   enableServiceLinks?: bool
-  ephemeralContainers?: array # object
-  hostAliases?: array # object
+  ephemeralContainers?: array<object>
+  hostAliases?: array<object>
   hostIPC?: bool
   hostNetwork?: bool
   hostPID?: bool
   hostUsers?: bool
   hostname?: string
-  imagePullSecrets?: array # object
-  initContainers?: array # Container
+  imagePullSecrets?: array<object>
+  initContainers?: array<Container>
   nodeName?: string
-  nodeSelector?: object
+  nodeSelector?: map<string>
   os?: object
-  overhead?: object
+  overhead?: map<Quantity>
   preemptionPolicy?: string
   priority?: int
   priorityClassName?: string
-  readinessGates?: array # object
-  resourceClaims?: array # object
+  readinessGates?: array<object>
+  resourceClaims?: array<object>
   restartPolicy?: string
   runtimeClassName?: string
   schedulerName?: string
-  schedulingGates?: array # object
+  schedulingGates?: array<object>
   securityContext?: object
   serviceAccount?: string
   serviceAccountName?: string
@@ -42,9 +43,9 @@ schema PodSpec {
   shareProcessNamespace?: bool
   subdomain?: string
   terminationGracePeriodSeconds?: int
-  tolerations?: array # object
-  topologySpreadConstraints?: array # object
-  volumes?: array # Volume
+  tolerations?: array<object>
+  topologySpreadConstraints?: array<object>
+  volumes?: array<Volume>
   ...
 }
 
@@ -55,18 +56,18 @@ schema PodTemplateSpec {
 }
 
 schema Container {
-  args?: array # string
-  command?: array # string
-  env?: array # EnvVar
-  envFrom?: array # object
+  args?: array<string>
+  command?: array<string>
+  env?: array<EnvVar>
+  envFrom?: array<object>
   image?: string
   imagePullPolicy?: string
   lifecycle?: object
   livenessProbe?: Probe
   name: string
-  ports?: array # ContainerPort
+  ports?: array<ContainerPort>
   readinessProbe?: Probe
-  resizePolicy?: array # object
+  resizePolicy?: array<object>
   resources?: ResourceRequirements
   restartPolicy?: string
   securityContext?: SecurityContext
@@ -76,8 +77,8 @@ schema Container {
   terminationMessagePath?: string
   terminationMessagePolicy?: string
   tty?: bool
-  volumeDevices?: array # object
-  volumeMounts?: array # VolumeMount
+  volumeDevices?: array<object>
+  volumeMounts?: array<VolumeMount>
   workingDir?: string
   ...
 }
@@ -153,7 +154,7 @@ schema Volume {
 
 schema ConfigMapVolumeSource {
   defaultMode?: int
-  items?: array # KeyToPath
+  items?: array<KeyToPath>
   name?: string
   optional?: bool
   ...
@@ -161,7 +162,7 @@ schema ConfigMapVolumeSource {
 
 schema SecretVolumeSource {
   defaultMode?: int
-  items?: array # KeyToPath
+  items?: array<KeyToPath>
   optional?: bool
   secretName?: string
   ...
@@ -186,9 +187,9 @@ schema HostPathVolumeSource {
 }
 
 schema ResourceRequirements {
-  claims?: array # object
-  limits?: object
-  requests?: object
+  claims?: array<object>
+  limits?: map<Quantity>
+  requests?: map<Quantity>
   ...
 }
 
@@ -208,7 +209,7 @@ schema Probe {
 
 schema HTTPGetAction {
   host?: string
-  httpHeaders?: array # object
+  httpHeaders?: array<object>
   path?: string
   port: IntOrString
   scheme?: string
@@ -222,7 +223,7 @@ schema TCPSocketAction {
 }
 
 schema ExecAction {
-  command?: array # string
+  command?: array<string>
   ...
 }
 
@@ -245,20 +246,20 @@ schema SecurityContext {
 schema ServiceSpec {
   allocateLoadBalancerNodePorts?: bool
   clusterIP?: string
-  clusterIPs?: array # string
-  externalIPs?: array # string
+  clusterIPs?: array<string>
+  externalIPs?: array<string>
   externalName?: string
   externalTrafficPolicy?: string
   healthCheckNodePort?: int
   internalTrafficPolicy?: string
-  ipFamilies?: array # string
+  ipFamilies?: array<string>
   ipFamilyPolicy?: string
   loadBalancerClass?: string
   loadBalancerIP?: string
-  loadBalancerSourceRanges?: array # string
-  ports?: array # ServicePort
+  loadBalancerSourceRanges?: array<string>
+  ports?: array<ServicePort>
   publishNotReadyAddresses?: bool
-  selector?: object
+  selector?: map<string>
   sessionAffinity?: string
   sessionAffinityConfig?: object
   trafficDistribution?: string
@@ -278,8 +279,8 @@ schema ServicePort {
 
 schema ConfigMap {
   apiVersion?: string
-  binaryData?: object
-  data?: object
+  binaryData?: map<string>
+  data?: map<string>
   immutable?: bool
   kind?: string
   metadata?: ObjectMeta
@@ -288,11 +289,11 @@ schema ConfigMap {
 
 schema Secret {
   apiVersion?: string
-  data?: object
+  data?: map<string>
   immutable?: bool
   kind?: string
   metadata?: ObjectMeta
-  stringData?: object
+  stringData?: map<string>
   "type"?: string
   ...
 }
@@ -316,7 +317,7 @@ schema PersistentVolumeClaim {
 }
 
 schema PersistentVolumeClaimSpec {
-  accessModes?: array # string
+  accessModes?: array<string>
   dataSource?: object
   dataSourceRef?: object
   resources?: object
@@ -349,10 +350,10 @@ schema Namespace {
 schema ServiceAccount {
   apiVersion?: string
   automountServiceAccountToken?: bool
-  imagePullSecrets?: array # object
+  imagePullSecrets?: array<object>
   kind?: string
   metadata?: ObjectMeta
-  secrets?: array # object
+  secrets?: array<object>
   ...
 }
 

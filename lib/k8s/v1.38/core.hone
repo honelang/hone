@@ -1,0 +1,408 @@
+# Kubernetes core schemas (auto-generated)
+#
+# Generated from kubernetes/kubernetes v1.38.0 (OpenAPI v3).
+# Do not edit manually -- regenerate with scripts/generate-k8s-schemas.py
+
+import "./_meta.hone" as meta
+import "./_types.hone" as types
+
+schema PodSpec {
+  activeDeadlineSeconds?: int
+  affinity?: object
+  automountServiceAccountToken?: bool
+  containers: array<Container>
+  dnsConfig?: object
+  dnsPolicy?: string
+  enableServiceLinks?: bool
+  ephemeralContainers?: array<object>
+  evictionResponders?: array<object>
+  hostAliases?: array<object>
+  hostIPC?: bool
+  hostNetwork?: bool
+  hostPID?: bool
+  hostUsers?: bool
+  hostname?: string
+  hostnameOverride?: string
+  imagePullSecrets?: array<object>
+  initContainers?: array<Container>
+  nodeName?: string
+  nodeSelector?: map<string>
+  os?: object
+  overhead?: map<Quantity>
+  podNetwork?: string
+  preemptionPolicy?: string
+  priority?: int
+  priorityClassName?: string
+  readinessGates?: array<object>
+  resourceClaims?: array<object>
+  resources?: ResourceRequirements
+  restartPolicy?: string
+  runtimeClassName?: string
+  schedulerName?: string
+  schedulingGates?: array<object>
+  schedulingGroup?: object
+  securityContext?: object
+  serviceAccount?: string
+  serviceAccountName?: string
+  setHostnameAsFQDN?: bool
+  shareProcessNamespace?: bool
+  subdomain?: string
+  terminationGracePeriodSeconds?: int
+  tolerations?: array<object>
+  topologySpreadConstraints?: array<object>
+  volumes?: array<Volume>
+  ...
+}
+
+schema PodTemplateSpec {
+  metadata?: ObjectMeta
+  spec?: PodSpec
+  ...
+}
+
+schema Container {
+  args?: array<string>
+  command?: array<string>
+  env?: array<EnvVar>
+  envFrom?: array<object>
+  hostCgroupNamespace?: bool
+  image?: string
+  imagePullPolicy?: string
+  lifecycle?: object
+  livenessProbe?: Probe
+  name: string
+  ports?: array<ContainerPort>
+  readinessProbe?: Probe
+  resizePolicy?: array<object>
+  resources?: ResourceRequirements
+  restartPolicy?: string
+  restartPolicyRules?: array<object>
+  securityContext?: SecurityContext
+  startupProbe?: Probe
+  stdin?: bool
+  stdinOnce?: bool
+  terminationMessagePath?: string
+  terminationMessagePolicy?: string
+  tty?: bool
+  volumeDevices?: array<object>
+  volumeMounts?: array<VolumeMount>
+  workingDir?: string
+  ...
+}
+
+schema ContainerPort {
+  containerPort: int
+  hostIP?: string
+  hostPort?: int
+  name?: string
+  protocol?: string
+  ...
+}
+
+schema EnvVar {
+  name: string
+  value?: string
+  valueFrom?: EnvVarSource
+  ...
+}
+
+schema EnvVarSource {
+  configMapKeyRef?: ConfigMapKeySelector
+  fieldRef?: ObjectFieldSelector
+  fileKeyRef?: object
+  resourceFieldRef?: ResourceFieldSelector
+  secretKeyRef?: SecretKeySelector
+  ...
+}
+
+schema VolumeMount {
+  bindMountOptions?: array<string>
+  mountPath: string
+  mountPropagation?: string
+  name: string
+  readOnly?: bool
+  recursiveReadOnly?: string
+  subPath?: string
+  subPathExpr?: string
+  ...
+}
+
+schema Volume {
+  awsElasticBlockStore?: object
+  azureDisk?: object
+  azureFile?: object
+  cephfs?: object
+  cinder?: object
+  configMap?: ConfigMapVolumeSource
+  csi?: object
+  downwardAPI?: object
+  emptyDir?: EmptyDirVolumeSource
+  ephemeral?: object
+  fc?: object
+  flexVolume?: object
+  flocker?: object
+  gcePersistentDisk?: object
+  gitRepo?: object
+  glusterfs?: object
+  hostPath?: HostPathVolumeSource
+  image?: object
+  iscsi?: object
+  name: string
+  nfs?: object
+  persistentVolumeClaim?: PersistentVolumeClaimVolumeSource
+  photonPersistentDisk?: object
+  portworxVolume?: object
+  projected?: object
+  quobyte?: object
+  rbd?: object
+  scaleIO?: object
+  "secret"?: SecretVolumeSource
+  storageos?: object
+  vsphereVolume?: object
+  ...
+}
+
+schema ConfigMapVolumeSource {
+  defaultMode?: int
+  defaultUser?: int
+  items?: array<KeyToPath>
+  name?: string
+  optional?: bool
+  ...
+}
+
+schema SecretVolumeSource {
+  defaultMode?: int
+  defaultUser?: int
+  items?: array<KeyToPath>
+  optional?: bool
+  secretName?: string
+  ...
+}
+
+schema EmptyDirVolumeSource {
+  medium?: string
+  mode?: int
+  sizeLimit?: Quantity
+  ...
+}
+
+schema PersistentVolumeClaimVolumeSource {
+  claimName: string
+  readOnly?: bool
+  ...
+}
+
+schema HostPathVolumeSource {
+  path: string
+  "type"?: string
+  ...
+}
+
+schema ResourceRequirements {
+  claims?: array<object>
+  limits?: map<Quantity>
+  requests?: map<Quantity>
+  ...
+}
+
+schema Probe {
+  exec?: ExecAction
+  failureThreshold?: int
+  grpc?: object
+  httpGet?: HTTPGetAction
+  initialDelaySeconds?: int
+  periodSeconds?: int
+  successThreshold?: int
+  tcpSocket?: TCPSocketAction
+  terminationGracePeriodSeconds?: int
+  timeoutSeconds?: int
+  ...
+}
+
+schema HTTPGetAction {
+  host?: string
+  httpHeaders?: array<object>
+  path?: string
+  port: IntOrString
+  protocol?: string
+  scheme?: string
+  ...
+}
+
+schema TCPSocketAction {
+  host?: string
+  port: IntOrString
+  ...
+}
+
+schema ExecAction {
+  command?: array<string>
+  ...
+}
+
+schema SecurityContext {
+  allowPrivilegeEscalation?: bool
+  appArmorProfile?: object
+  capabilities?: object
+  cgroupOptions?: object
+  privileged?: bool
+  procMount?: string
+  readOnlyRootFilesystem?: bool
+  runAsGroup?: int
+  runAsNonRoot?: bool
+  runAsUser?: int
+  seLinuxOptions?: object
+  seccompProfile?: object
+  windowsOptions?: object
+  ...
+}
+
+schema ServiceSpec {
+  allocateLoadBalancerNodePorts?: bool
+  clusterIP?: string
+  clusterIPs?: array<string>
+  externalIPs?: array<string>
+  externalName?: string
+  externalTrafficPolicy?: string
+  healthCheckNodePort?: int
+  internalTrafficPolicy?: string
+  ipFamilies?: array<string>
+  ipFamilyPolicy?: string
+  loadBalancerClass?: string
+  loadBalancerIP?: string
+  loadBalancerSourceRanges?: array<string>
+  ports?: array<ServicePort>
+  publishNotReadyAddresses?: bool
+  selector?: map<string>
+  sessionAffinity?: string
+  sessionAffinityConfig?: object
+  trafficDistribution?: string
+  "type"?: string
+  ...
+}
+
+schema ServicePort {
+  appProtocol?: string
+  name?: string
+  nodePort?: int
+  port: int
+  protocol?: string
+  targetPort?: IntOrString
+  ...
+}
+
+schema ConfigMap {
+  apiVersion?: string
+  binaryData?: map<string>
+  data?: map<string>
+  immutable?: bool
+  kind?: string
+  metadata?: ObjectMeta
+  ...
+}
+
+schema Secret {
+  apiVersion?: string
+  data?: map<string>
+  immutable?: bool
+  kind?: string
+  metadata?: ObjectMeta
+  stringData?: map<string>
+  "type"?: string
+  ...
+}
+
+schema Service {
+  apiVersion?: string
+  kind?: string
+  metadata?: ObjectMeta
+  spec?: ServiceSpec
+  status?: object
+  ...
+}
+
+schema PersistentVolumeClaim {
+  apiVersion?: string
+  kind?: string
+  metadata?: ObjectMeta
+  spec?: PersistentVolumeClaimSpec
+  status?: object
+  ...
+}
+
+schema PersistentVolumeClaimSpec {
+  accessModes?: array<string>
+  dataSource?: object
+  dataSourceRef?: object
+  resources?: object
+  selector?: LabelSelector
+  storageClassName?: string
+  volumeAttributesClassName?: string
+  volumeMode?: string
+  volumeName?: string
+  ...
+}
+
+schema Pod {
+  apiVersion?: string
+  kind?: string
+  metadata?: ObjectMeta
+  spec?: PodSpec
+  status?: object
+  ...
+}
+
+schema Namespace {
+  apiVersion?: string
+  kind?: string
+  metadata?: ObjectMeta
+  spec?: object
+  status?: object
+  ...
+}
+
+schema ServiceAccount {
+  apiVersion?: string
+  automountServiceAccountToken?: bool
+  imagePullSecrets?: array<object>
+  kind?: string
+  metadata?: ObjectMeta
+  secrets?: array<object>
+  ...
+}
+
+schema KeyToPath {
+  key: string
+  mode?: int
+  path: string
+  user?: int
+  ...
+}
+
+schema ObjectFieldSelector {
+  apiVersion?: string
+  fieldPath: string
+  ...
+}
+
+schema ConfigMapKeySelector {
+  key: string
+  name?: string
+  optional?: bool
+  ...
+}
+
+schema SecretKeySelector {
+  key: string
+  name?: string
+  optional?: bool
+  ...
+}
+
+schema ResourceFieldSelector {
+  containerName?: string
+  divisor?: Quantity
+  resource: string
+  ...
+}

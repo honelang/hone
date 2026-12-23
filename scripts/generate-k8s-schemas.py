@@ -1,26 +1,44 @@
 #!/usr/bin/env python3
-"""Generate Hone schema files from Kubernetes JSON Schema definitions.
+"""Generate Hone schema files directly from official Kubernetes OpenAPI specs.
 
-Downloads _definitions.json from yannh/kubernetes-json-schema and generates
+Downloads OpenAPI v3 specifications directly from the official
+kubernetes/kubernetes repository (api/openapi-spec/v3/) — or OpenAPI v2
+(api/openapi-spec/swagger.json) when --source v2 is passed — and generates
 curated Hone schema files for common K8s resource types.
 
 Usage:
-    python3 scripts/generate-k8s-schemas.py [--version 1.30] [--output lib/k8s]
+    python3 scripts/generate-k8s-schemas.py [--version 1.38] [--output lib/k8s]
+    python3 scripts/generate-k8s-schemas.py --version 1.38 --source v2
+    python3 scripts/generate-k8s-schemas.py --version 1.38 --spec /path/to/openapi-v3-dir
 """
 
 import argparse
+import glob
 import json
 import os
 import sys
 import urllib.request
-from collections import defaultdict
 
 # Hone reserved words that must be quoted as field names
+# (kept in sync with TokenKind::keyword_from_str in src/lexer/token.rs)
 RESERVED_WORDS = {
     "let", "when", "else", "for", "import", "from", "true", "false", "null",
     "assert", "type", "schema", "variant", "expect", "secret", "policy",
-    "deny", "warn", "use", "in", "as", "fn",
+    "deny", "warn", "use", "in", "as", "fn", "extends", "doc",
 }
+
+# Official kubernetes/kubernetes api/openapi-spec/v3/ files covering CURATED
+OPENAPI_V3_FILES = [
+    "api__v1_openapi.json",
+    "apis__apps__v1_openapi.json",
+    "apis__batch__v1_openapi.json",
+    "apis__networking.k8s.io__v1_openapi.json",
+    "apis__rbac.authorization.k8s.io__v1_openapi.json",
+]
+
+K8S_RAW_BASE = "https://raw.githubusercontent.com/kubernetes/kubernetes"
+
+SHARED_TYPE_ALIASES = {"IntOrString", "Quantity", "K8sName", "K8sDnsLabel"}
 
 # Curated list of definitions to include, grouped by output file.
 # Keys are output file names, values are lists of K8s definition suffixes
@@ -112,16 +130,86 @@ CURATED = {
     ],
 }
 
-# Map from full K8s definition key to short Hone schema name
+TYPE_MAP = {
+    "string": "string",
+    "integer": "int",
+    "number": "float",
+    "boolean": "bool",
+    "object": "object",
+    "array": "array",
+}
+
+
+def normalize_version(raw_version):
+    """Normalize a version argument into (dir_version, git_tag).
+
+    Examples:
+        "1.33"   -> ("v1.33", "v1.33.0")
+        "v1.33"  -> ("v1.33", "v1.33.0")
+        "1.33.4" -> ("v1.33.4", "v1.33.4")
+    """
+    ver = raw_version.lstrip("v")
+    parts = ver.split(".")
+    if len(parts) == 2:
+        return f"v{ver}", f"v{ver}.0"
+    return f"v{ver}", f"v{ver}"
+
+
+def extract_schemas_from_doc(doc):
+    """Extract schema dictionary from either OpenAPI v3 or OpenAPI v2 / Swagger JSON."""
+    if "components" in doc and "schemas" in doc["components"]:
+        return doc["components"]["schemas"]
+    if "definitions" in doc:
+        return doc["definitions"]
+    return {}
+
+
+def load_definitions_from_path(spec_path):
+    """Load OpenAPI v3/v2 definitions from a local JSON file or directory."""
+    if os.path.isdir(spec_path):
+        merged = {}
+        files = sorted(glob.glob(os.path.join(spec_path, "*.json")))
+        if not files:
+            raise SystemExit(f"No .json files found in {spec_path}")
+        for fp in files:
+            with open(fp) as f:
+                merged.update(extract_schemas_from_doc(json.load(f)))
+        return merged, f"local directory ({spec_path})"
+
+    with open(spec_path) as f:
+        doc = json.load(f)
+    spec_label = "OpenAPI v3" if "components" in doc else "OpenAPI v2"
+    return extract_schemas_from_doc(doc), f"local {spec_label} ({os.path.basename(spec_path)})"
+
+
+def download_definitions(git_tag, source):
+    """Download official OpenAPI definitions directly from kubernetes/kubernetes."""
+    if source == "v2":
+        url = f"{K8S_RAW_BASE}/{git_tag}/api/openapi-spec/swagger.json"
+        print(f"Downloading {url}")
+        with urllib.request.urlopen(url) as resp:
+            doc = json.loads(resp.read())
+        return extract_schemas_from_doc(doc), f"kubernetes/kubernetes {git_tag} (OpenAPI v2)"
+
+    merged = {}
+    for filename in OPENAPI_V3_FILES:
+        url = f"{K8S_RAW_BASE}/{git_tag}/api/openapi-spec/v3/{filename}"
+        print(f"Downloading {url}")
+        with urllib.request.urlopen(url) as resp:
+            doc = json.loads(resp.read())
+        merged.update(extract_schemas_from_doc(doc))
+    return merged, f"kubernetes/kubernetes {git_tag} (OpenAPI v3)"
+
+
+def extract_ref_key(ref_str):
+    """Convert '#/components/schemas/io.k8s...' or '#/definitions/io.k8s...' to full key."""
+    return ref_str.rsplit("/", 1)[-1]
+
+
 def schema_name(full_key):
     """Convert io.k8s.api.apps.v1.Deployment -> Deployment"""
     return full_key.rsplit(".", 1)[-1]
 
-def safe_field(name):
-    """Quote reserved words for body key-value pairs."""
-    if name in RESERVED_WORDS:
-        return f'"{name}"'
-    return name
 
 def schema_field_name(name):
     """Format a field name for use inside a schema definition.
@@ -132,14 +220,21 @@ def schema_field_name(name):
         return f'"{name}"'
     return name
 
-def resolve_ref(ref_str, included_names):
-    """Resolve a $ref to a Hone schema name, or 'object' if not included."""
-    # "#/definitions/io.k8s.api.apps.v1.Deployment"
-    full_key = ref_str.replace("#/definitions/", "")
+
+def resolve_ref(ref_str, included_names, definitions):
+    """Resolve a $ref to a Hone schema/alias name, primitive type, or 'object'."""
+    full_key = extract_ref_key(ref_str)
     name = schema_name(full_key)
     if name in included_names:
         return name
+    # Unwrap non-included primitive aliases such as meta.v1.Time (string)
+    target = definitions.get(full_key)
+    if isinstance(target, dict) and not target.get("properties"):
+        raw_type = extract_type(target.get("type"))
+        if raw_type in ("string", "integer", "number", "boolean"):
+            return TYPE_MAP[raw_type]
     return "object"
+
 
 def extract_type(type_val):
     """Extract type from string or nullable array form."""
@@ -151,29 +246,35 @@ def extract_type(type_val):
             return non_null[0]
     return None
 
-def map_type(prop_schema, included_names):
-    """Convert a JSON Schema property to a Hone type string."""
-    # $ref
-    if "$ref" in prop_schema:
-        return resolve_ref(prop_schema["$ref"], included_names)
 
-    # allOf - take first
+def map_type(prop_schema, included_names, definitions):
+    """Convert an OpenAPI / JSON Schema property to a Hone type expression."""
+    if not isinstance(prop_schema, dict):
+        return "object"
+
+    # Direct $ref
+    if "$ref" in prop_schema:
+        return resolve_ref(prop_schema["$ref"], included_names, definitions)
+
+    # allOf (OpenAPI v3 wraps $ref in allOf when siblings like description/default exist)
     if "allOf" in prop_schema:
         items = prop_schema["allOf"]
         if items:
-            return map_type(items[0], included_names)
+            return map_type(items[0], included_names, definitions)
 
-    # oneOf/anyOf - check for IntOrString pattern
+    # oneOf / anyOf (IntOrString, Quantity, nullable unions)
     for key in ("oneOf", "anyOf"):
         if key in prop_schema:
             types = []
             for item in prop_schema[key]:
-                t = extract_type(item.get("type"))
+                t = extract_type(item.get("type")) if isinstance(item, dict) else None
                 if t:
                     types.append(t)
             non_null = [t for t in types if t != "null"]
             if set(non_null) == {"string", "integer"}:
                 return "IntOrString"
+            if set(non_null) == {"string", "number"}:
+                return "Quantity"
             if len(non_null) == 1:
                 return TYPE_MAP.get(non_null[0], non_null[0])
             return "object"
@@ -185,11 +286,6 @@ def map_type(prop_schema, included_names):
     if type_str == "string":
         return "string"
     elif type_str == "integer":
-        fmt = prop_schema.get("format", "")
-        if fmt == "int32":
-            return "int"
-        elif fmt == "int64":
-            return "int"
         return "int"
     elif type_str == "number":
         return "float"
@@ -197,29 +293,23 @@ def map_type(prop_schema, included_names):
         return "bool"
     elif type_str == "array":
         items = prop_schema.get("items", {})
-        item_type = map_type(items, included_names)
-        return f"array # {item_type}"
+        item_type = map_type(items, included_names, definitions)
+        return f"array<{item_type}>"
     elif type_str == "object":
+        add_props = prop_schema.get("additionalProperties")
+        if isinstance(add_props, dict) and any(
+            k in add_props for k in ("type", "$ref", "allOf", "oneOf", "anyOf")
+        ):
+            val_type = map_type(add_props, included_names, definitions)
+            return f"map<{val_type}>"
         return "object"
     elif type_str is None:
-        # No type - check for properties
-        if "properties" in prop_schema:
-            return "object"
         return "object"
 
     return "object"
 
-TYPE_MAP = {
-    "string": "string",
-    "integer": "int",
-    "number": "float",
-    "boolean": "bool",
-    "object": "object",
-    "array": "array",
-}
 
-
-def generate_schema(name, definition, included_names):
+def generate_schema(name, definition, included_names, definitions):
     """Generate a single Hone schema definition."""
     props = definition.get("properties", {})
     required = set(definition.get("required", []))
@@ -231,7 +321,7 @@ def generate_schema(name, definition, included_names):
     # Sort properties alphabetically, quoting reserved words
     for prop_name in sorted(props.keys()):
         prop_schema = props[prop_name]
-        type_str = map_type(prop_schema, included_names)
+        type_str = map_type(prop_schema, included_names, definitions)
         field = schema_field_name(prop_name)
         opt = "" if prop_name in required else "?"
         lines.append(f"  {field}{opt}: {type_str}")
@@ -254,44 +344,79 @@ def build_full_key_map(definitions):
     return result
 
 
-def find_dependencies(definition, all_defs, included_names):
-    """Find which included schemas this definition references."""
+def collect_schema_refs(prop_schema, included_names, deps):
+    """Recursively collect referenced schema/type names from a property schema."""
+    if not isinstance(prop_schema, dict):
+        return
+
+    if "$ref" in prop_schema:
+        ref_name = schema_name(extract_ref_key(prop_schema["$ref"]))
+        if ref_name in included_names:
+            deps.add(ref_name)
+
+    for key in ("allOf", "oneOf", "anyOf"):
+        if key in prop_schema:
+            types = []
+            for item in prop_schema[key]:
+                collect_schema_refs(item, included_names, deps)
+                if isinstance(item, dict):
+                    t = extract_type(item.get("type"))
+                    if t:
+                        types.append(t)
+            non_null = {t for t in types if t != "null"}
+            if non_null == {"string", "integer"}:
+                deps.add("IntOrString")
+            elif non_null == {"string", "number"}:
+                deps.add("Quantity")
+
+    if "items" in prop_schema:
+        collect_schema_refs(prop_schema["items"], included_names, deps)
+
+    add_props = prop_schema.get("additionalProperties")
+    if isinstance(add_props, dict):
+        collect_schema_refs(add_props, included_names, deps)
+
+
+def find_dependencies(definition, included_names):
+    """Find which included schemas or shared type aliases this definition references."""
     deps = set()
-    props = definition.get("properties", {})
-    for prop_schema in props.values():
-        if "$ref" in prop_schema:
-            ref_name = schema_name(prop_schema["$ref"].replace("#/definitions/", ""))
-            if ref_name in included_names:
-                deps.add(ref_name)
-        if "items" in prop_schema and "$ref" in prop_schema.get("items", {}):
-            ref_name = schema_name(prop_schema["items"]["$ref"].replace("#/definitions/", ""))
-            if ref_name in included_names:
-                deps.add(ref_name)
+    for prop_schema in definition.get("properties", {}).values():
+        collect_schema_refs(prop_schema, included_names, deps)
     return deps
 
 
-def generate_types_file():
-    """Generate the _types.hone with shared type aliases."""
-    return """# Kubernetes shared type aliases
+def generate_types_file(source_label):
+    """Generate _types.hone with shared type aliases."""
+    return f"""# Kubernetes shared type aliases
 #
+# Generated from {source_label}.
 # Common constrained types used across K8s resource schemas.
 # Import these in your .hone files alongside the resource schemas.
 
-type IntOrString = string
-type Quantity = string
+type IntOrString = int | string
+type Quantity = string | number
 type K8sName = string(1, 253)
 type K8sDnsLabel = string(1, 63)
 """
 
 
-def generate_file(file_name, suffixes, definitions, key_map, all_included_names, file_schemas):
+def generate_file(
+    file_name,
+    suffixes,
+    definitions,
+    key_map,
+    all_included_names,
+    file_schemas,
+    source_label,
+):
     """Generate a single .hone schema file."""
-    lines = []
-    lines.append(f"# Kubernetes {file_name} schemas (auto-generated)")
-    lines.append(f"#")
-    lines.append(f"# Generated from kubernetes-json-schema v1.30.")
-    lines.append(f"# Do not edit manually -- regenerate with scripts/generate-k8s-schemas.py")
-    lines.append("")
+    lines = [
+        f"# Kubernetes {file_name} schemas (auto-generated)",
+        "#",
+        f"# Generated from {source_label}.",
+        "# Do not edit manually -- regenerate with scripts/generate-k8s-schemas.py",
+        "",
+    ]
 
     # Determine which files we need to import
     imports_needed = set()
@@ -306,36 +431,15 @@ def generate_file(file_name, suffixes, definitions, key_map, all_included_names,
         if not full_key or full_key not in definitions:
             continue
         definition = definitions[full_key]
-        deps = find_dependencies(definition, definitions, all_included_names)
+        deps = find_dependencies(definition, all_included_names)
         for dep in deps:
-            if dep not in schemas_in_this_file and dep != "IntOrString":
-                # Find which file contains this schema
+            if dep in SHARED_TYPE_ALIASES:
+                imports_needed.add("_types")
+            elif dep not in schemas_in_this_file:
                 for other_file, other_schemas in file_schemas.items():
                     if dep in other_schemas and other_file != file_name:
                         imports_needed.add(other_file)
                         break
-
-    # Always import _types if we reference IntOrString
-    needs_types = False
-    for suffix in suffixes:
-        full_key = key_map.get(suffix)
-        if not full_key or full_key not in definitions:
-            continue
-        definition = definitions[full_key]
-        for prop_schema in definition.get("properties", {}).values():
-            for key in ("oneOf", "anyOf"):
-                if key in prop_schema:
-                    types = []
-                    for item in prop_schema[key]:
-                        t = extract_type(item.get("type"))
-                        if t:
-                            types.append(t)
-                    non_null = [t for t in types if t != "null"]
-                    if set(non_null) == {"string", "integer"}:
-                        needs_types = True
-
-    if needs_types:
-        imports_needed.add("_types")
 
     # Write imports
     for imp in sorted(imports_needed):
@@ -352,7 +456,7 @@ def generate_file(file_name, suffixes, definitions, key_map, all_included_names,
             continue
         name = schema_name(full_key)
         definition = definitions[full_key]
-        schema_str = generate_schema(name, definition, all_included_names)
+        schema_str = generate_schema(name, definition, all_included_names, definitions)
         if schema_str:
             if schemas_written:
                 lines.append("")
@@ -364,35 +468,50 @@ def generate_file(file_name, suffixes, definitions, key_map, all_included_names,
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate Hone K8s schema library")
-    parser.add_argument("--version", default="1.30", help="K8s version (default: 1.30)")
-    parser.add_argument("--output", default="lib/k8s", help="Output directory (default: lib/k8s)")
-    parser.add_argument("--definitions", help="Path to local _definitions.json (skip download)")
+    parser = argparse.ArgumentParser(
+        description="Generate Hone K8s schema library from official kubernetes/kubernetes OpenAPI specs"
+    )
+    parser.add_argument(
+        "--version",
+        default="1.38",
+        help="Kubernetes version (e.g. 1.38 or 1.38.0; default: 1.38)",
+    )
+    parser.add_argument(
+        "--output",
+        default="lib/k8s",
+        help="Output directory (default: lib/k8s)",
+    )
+    parser.add_argument(
+        "--source",
+        choices=("v3", "v2"),
+        default="v3",
+        help="Official Kubernetes OpenAPI spec version to download (default: v3)",
+    )
+    parser.add_argument(
+        "--spec",
+        "--definitions",
+        dest="spec",
+        help="Path to a local OpenAPI v3 directory, OpenAPI v3 file, or swagger.json (skip download)",
+    )
     args = parser.parse_args()
 
-    version = args.version
-    minor = f"v{version}.0"
-    out_dir = os.path.join(args.output, f"v{version}")
+    dir_version, git_tag = normalize_version(args.version)
+    out_dir = os.path.join(args.output, dir_version)
 
     # Load definitions
-    if args.definitions:
-        print(f"Loading definitions from {args.definitions}")
-        with open(args.definitions) as f:
-            data = json.load(f)
+    if args.spec:
+        print(f"Loading OpenAPI definitions from {args.spec}")
+        definitions, source_label = load_definitions_from_path(args.spec)
     else:
-        url = f"https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/{minor}/_definitions.json"
-        print(f"Downloading {url}")
-        with urllib.request.urlopen(url) as resp:
-            data = json.loads(resp.read())
+        definitions, source_label = download_definitions(git_tag, args.source)
 
-    definitions = data["definitions"]
-    print(f"Loaded {len(definitions)} definitions")
+    print(f"Loaded {len(definitions)} definitions from {source_label}")
 
     # Build key map
     key_map = build_full_key_map(definitions)
 
     # Collect all included schema names
-    all_included_names = {"IntOrString", "Quantity", "K8sName", "K8sDnsLabel"}
+    all_included_names = set(SHARED_TYPE_ALIASES)
     file_schemas = {}
     for file_name, suffixes in CURATED.items():
         schemas = set()
@@ -408,7 +527,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     # Generate _types.hone
-    types_content = generate_types_file()
+    types_content = generate_types_file(source_label)
     types_path = os.path.join(out_dir, "_types.hone")
     with open(types_path, "w") as f:
         f.write(types_content)
@@ -418,8 +537,13 @@ def main():
     total_schemas = 0
     for file_name, suffixes in CURATED.items():
         content = generate_file(
-            file_name, suffixes, definitions, key_map,
-            all_included_names, file_schemas
+            file_name,
+            suffixes,
+            definitions,
+            key_map,
+            all_included_names,
+            file_schemas,
+            source_label,
         )
         file_path = os.path.join(out_dir, f"{file_name}.hone")
         with open(file_path, "w") as f:

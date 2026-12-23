@@ -1,6 +1,6 @@
 # Kubernetes apps schemas (auto-generated)
 #
-# Generated from kubernetes-json-schema v1.30.
+# Generated from kubernetes/kubernetes v1.30.0 (OpenAPI v3).
 # Do not edit manually -- regenerate with scripts/generate-k8s-schemas.py
 
 import "./_meta.hone" as meta
@@ -65,7 +65,7 @@ schema StatefulSetSpec {
   serviceName: string
   template: PodTemplateSpec
   updateStrategy?: object
-  volumeClaimTemplates?: array # PersistentVolumeClaim
+  volumeClaimTemplates?: array<PersistentVolumeClaim>
   ...
 }
 

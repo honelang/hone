@@ -1,9 +1,10 @@
 # Kubernetes shared type aliases
 #
+# Generated from kubernetes/kubernetes v1.33.0 (OpenAPI v3).
 # Common constrained types used across K8s resource schemas.
 # Import these in your .hone files alongside the resource schemas.
 
-type IntOrString = string
-type Quantity = string
+type IntOrString = int | string
+type Quantity = string | number
 type K8sName = string(1, 253)
 type K8sDnsLabel = string(1, 63)
