@@ -463,7 +463,17 @@ policy port_range warn when output.port < 1024 {
 | `to_float(v)` | Convert to float | `to_float("3.14")` --> `3.14` |
 | `to_str(v)` | Convert to string | `to_str(42)` --> `"42"` |
 | `to_bool(v)` | Convert to bool (truthiness) | `to_bool(1)` --> `true` |
+| `parse_bool(v)` | Strict bool parsing (`"false"` --> `false`) | `parse_bool("no")` --> `false` |
 | `merge(objs...)` | Shallow merge objects (right wins) | `merge({a: 1}, {b: 2})` --> `{a: 1, b: 2}` |
+| `deep_merge(objs...)` | Recursive deep merge (right wins) | `deep_merge({a: {x: 1}}, {a: {y: 2}})` |
+| `dig(obj, path..., default)` | Safe nested lookup (variadic or dotted) | `dig(cfg, "db.host", "localhost")` |
+| `coalesce(vals...)` | First non-null, non-empty value | `coalesce(null, "", "fallback")` --> `"fallback"` |
+| `to_yaml(v)` / `from_yaml(s)` | Serialize / parse YAML strings | `from_yaml("a: 1")` --> `{a: 1}` |
+| `regex_match(pat, s)` | Test regex match | `regex_match("^[0-9]+$", "42")` --> `true` |
+| `regex_replace(s, pat, rep)` | Regex replacement | `regex_replace("a1b2", "[0-9]", "x")` --> `"axbx"` |
+| `trim_prefix(s, p)` / `trim_suffix(s, p)` | Strip leading/trailing affix | `trim_prefix("https://a", "https://")` --> `"a"` |
+| `title(s)` | Title-case words | `title("hello world")` --> `"Hello World"` |
+| `omit(obj, keys...)` / `pick(obj, keys...)` | Exclude or select object keys | `pick({a: 1, b: 2}, ["a"])` --> `{a: 1}` |
 
 **Note:** `env()` and `file()` require the `--allow-env` flag. Builds are hermetic by default.
 
