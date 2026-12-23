@@ -17,18 +17,22 @@ This extension provides syntax highlighting and language server support for Hone
 
 ### Prerequisites
 
-First, install the Hone compiler:
+First, install the `hone` binary (from [GitHub Releases](https://github.com/honelang/hone/releases) or from source — it includes the built-in `hone lsp --stdio` language server):
 
 ```bash
-# Build from source
-cd /path/to/hone
-cargo build --release
-
-# Add to PATH
-export PATH="$PATH:/path/to/hone/target/release"
+# Or install from source
+cargo install --path /path/to/hone
 
 # Verify
 hone --version
+```
+
+### Install from GitHub Releases (recommended)
+
+Download `hone-lang-<version>.vsix` from [GitHub Releases](https://github.com/honelang/hone/releases):
+
+```bash
+code --install-extension hone-lang-0.4.0.vsix
 ```
 
 ### Development Install
@@ -45,10 +49,10 @@ npm run compile
 
 ```bash
 # macOS/Linux - VS Code
-ln -s /path/to/hone/editors/vscode ~/.vscode/extensions/hone-lang
+ln -s /path/to/hone/editors/vscode ~/.vscode/extensions/honelang.hone-lang-0.4.0
 
 # macOS/Linux - Cursor
-ln -s /path/to/hone/editors/vscode ~/.cursor/extensions/hone-lang
+ln -s /path/to/hone/editors/vscode ~/.cursor/extensions/honelang.hone-lang-0.4.0
 ```
 
 3. Restart VS Code / Cursor
@@ -144,10 +148,10 @@ Make sure the extension is installed:
 To publish to the VS Code Marketplace:
 
 ```bash
-npm install -g vsce
+npm install -g @vscode/vsce
 cd editors/vscode
 npm install
 npm run compile
-vsce package   # Creates hone-lang-0.1.0.vsix
+vsce package   # Creates hone-lang-0.4.0.vsix
 vsce publish   # Publishes to marketplace (needs PAT)
 ```

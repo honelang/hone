@@ -94,8 +94,40 @@ jobs {
     ]
   }
 
+  package_vscode {
+    "runs-on": "ubuntu-latest"
+
+    steps: [
+      steps.checkout,
+
+      {
+        uses: "actions/setup-node@v4",
+        with: { "node-version": "20" },
+      },
+
+      {
+        name: "Build and package VS Code extension",
+        run: join([
+          "cd editors/vscode",
+          "npm ci",
+          "npm run compile",
+          "npx --yes @vscode/vsce package",
+        ], "\n"),
+      },
+
+      {
+        name: "Upload VSIX artifact",
+        uses: "actions/upload-artifact@v4",
+        with: {
+          name: "hone-vscode",
+          path: "editors/vscode/*.vsix",
+        },
+      },
+    ]
+  }
+
   release {
-    needs: ["build"]
+    needs: ["build", "package_vscode"]
     "runs-on": "ubuntu-latest"
     steps: [
       steps.checkout,

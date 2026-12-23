@@ -20,6 +20,11 @@
         {
           "name": "comment.line.number-sign.hone",
           "match": "#.*$"
+        },
+        {
+          "name": "comment.block.hone",
+          "begin": "/\\*",
+          "end": "\\*/"
         }
       ]
     },
@@ -27,11 +32,11 @@
       "patterns": [
         {
           "name": "keyword.control.hone",
-          "match": "\\b(let|when|for|in|else|import|from|as|assert|schema|type|use|extends|variant|expect)\\b"
+          "match": "\\b(let|when|for|in|else|import|from|as|assert|schema|type|use|extends|variant|default|expect|secret|policy|deny|warn|fn|doc)\\b"
         },
         {
           "name": "storage.type.hone",
-          "match": "\\b(string|int|float|bool|null|any|number|object|array)\\b"
+          "match": "\\b(string|int|float|bool|null|any|number|object|array|map)\\b"
         }
       ]
     },
@@ -137,6 +142,10 @@
           "match": "\\?\\?"
         },
         {
+          "name": "keyword.operator.optionalchain.hone",
+          "match": "\\?\\."
+        },
+        {
           "name": "keyword.operator.append.hone",
           "match": "\\+:"
         },
@@ -150,7 +159,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.hone",
-          "match": "\\b(len|keys|values|contains|range|merge|upper|lower|trim|split|join|replace|concat|flatten|default|to_str|to_int|to_float|to_bool|to_json|from_json|base64_encode|base64_decode|env|file)\\b"
+          "match": "\\b(len|keys|values|contains|range|merge|deep_merge|dig|coalesce|upper|lower|title|trim|trim_prefix|trim_suffix|split|join|replace|regex_match|regex_replace|concat|flatten|default|to_str|to_int|to_float|to_bool|parse_bool|to_json|from_json|to_yaml|from_yaml|base64_encode|base64_decode|env|file|sort|starts_with|ends_with|min|max|abs|unique|sha256|type_of|substring|entries|from_entries|clamp|reverse|slice|omit|pick)\\b"
         }
       ]
     },

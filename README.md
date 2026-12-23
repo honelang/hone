@@ -541,12 +541,18 @@ An extension is included in the `editors/vscode/` directory, providing:
 - Rename Symbol (F2)
 - Format on Save
 
-To install:
+To install, ensure `hone` is on your `PATH` (it includes the built-in `hone lsp --stdio` language server), then install the `.vsix` attached to the latest [GitHub Release](https://github.com/honelang/hone/releases):
+
+```bash
+code --install-extension hone-lang-0.4.0.vsix
+```
+
+Or build from source:
 
 ```bash
 cd editors/vscode
 npm install && npm run compile
-ln -s "$(pwd)" ~/.vscode/extensions/hone-lang-0.1.0
+ln -s "$(pwd)" ~/.vscode/extensions/honelang.hone-lang-0.4.0
 ```
 
 See [editor setup guide](docs/editor-setup.md) for Neovim, Helix, and Sublime Text.

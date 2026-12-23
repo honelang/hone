@@ -4,6 +4,20 @@ Hone includes a Language Server Protocol (LSP) implementation and a VS Code / Cu
 
 ## VS Code / Cursor
 
+First ensure the `hone` binary is installed and on your `PATH` (every release binary includes the `hone lsp --stdio` language server).
+
+### Install from GitHub Releases (recommended)
+
+Download `hone-lang-<version>.vsix` from the latest [GitHub Release](https://github.com/honelang/hone/releases) and install it:
+
+```bash
+# VS Code
+code --install-extension hone-lang-0.4.0.vsix
+
+# Cursor
+cursor --install-extension hone-lang-0.4.0.vsix
+```
+
 ### Install from source
 
 ```bash
@@ -16,13 +30,13 @@ Then symlink the extension into your editor's extensions directory:
 
 ```bash
 # VS Code
-ln -s "$(pwd)" ~/.vscode/extensions/hone-lang-0.1.0
+ln -s "$(pwd)" ~/.vscode/extensions/honelang.hone-lang-0.4.0
 
 # Cursor
-ln -s "$(pwd)" ~/.cursor/extensions/hone-lang-0.1.0
+ln -s "$(pwd)" ~/.cursor/extensions/honelang.hone-lang-0.4.0
 ```
 
-Restart the editor after installation.
+Restart (or reload) the editor after installation. If VS Code is launched from a GUI dock and doesn't inherit your shell `PATH`, set `"hone.serverPath": "/path/to/hone"` in VS Code settings.
 
 ### Features
 
