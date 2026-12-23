@@ -420,7 +420,10 @@ use Server
 | `string("regex")` | String matching regex |
 | `bool` | Boolean |
 | `object` | Any object |
-| `array` | Any array |
+| `array` / `array<T>` | Array (optionally typed elements) |
+| `map` / `map<T>` | String-keyed map with typed values |
+| `"a" \| "b"` / `T \| U` | String-literal enums and union types |
+| `T?` | Optional / nullable type |
 | `SchemaName` | Reference to a named schema |
 
 ### `@unchecked` escape hatch
@@ -510,10 +513,15 @@ hone compile k8s.hone --output-dir ./manifests --format yaml
 |---|---|---|
 | `upper(s)` | `string -> string` | Uppercase |
 | `lower(s)` | `string -> string` | Lowercase |
+| `title(s)` | `string -> string` | Capitalize each word |
 | `trim(s)` | `string -> string` | Trim whitespace |
+| `trim_prefix(s, p)` | `string, string -> string` | Remove leading prefix if present |
+| `trim_suffix(s, p)` | `string, string -> string` | Remove trailing suffix if present |
 | `split(s, d)` | `string, string -> [string]` | Split by delimiter |
 | `join(arr, d)` | `[string], string -> string` | Join with delimiter |
 | `replace(s, from, to)` | `string, string, string -> string` | Replace all occurrences |
+| `regex_match(pat, s)` | `string, string -> bool` | Test if string matches regex |
+| `regex_replace(s, pat, rep)` | `string, string, string -> string` | Replace all regex matches |
 
 ### Encoding functions
 
@@ -523,6 +531,8 @@ hone compile k8s.hone --output-dir ./manifests --format yaml
 | `base64_decode(s)` | `string -> string` | Decode from base64 |
 | `to_json(v)` | `any -> string` | Serialize to JSON |
 | `from_json(s)` | `string -> any` | Parse JSON |
+| `to_yaml(v)` | `any -> string` | Serialize to YAML |
+| `from_yaml(s)` | `string -> any` | Parse YAML |
 
 ### Collection functions
 
@@ -535,6 +545,10 @@ hone compile k8s.hone --output-dir ./manifests --format yaml
 | `concat(arrays...)` | `array... -> array` | Concatenate arrays |
 | `flatten(arr)` | `array -> array` | Flatten one level |
 | `merge(objs...)` | `object... -> object` | Shallow merge (right wins) |
+| `deep_merge(objs...)` | `object... -> object` | Recursive deep merge (right wins) |
+| `dig(obj, path..., default)` | `object, ..., any -> any` | Safe nested traversal (variadic or dotted path) |
+| `omit(obj, keys...)` | `object, string\|[string] -> object` | Copy object without specified keys |
+| `pick(obj, keys...)` | `object, string\|[string] -> object` | Copy object with only specified keys |
 | `range(start, end, step?)` | `int... -> [int]` | Generate range |
 
 ### Conversion functions
@@ -545,7 +559,9 @@ hone compile k8s.hone --output-dir ./manifests --format yaml
 | `to_float(v)` | `int\|float\|string -> float` | Convert to float |
 | `to_str(v)` | `scalar -> string` | Convert to string |
 | `to_bool(v)` | `any -> bool` | Truthiness |
+| `parse_bool(v)` | `bool\|int\|string -> bool` | Strict bool parsing (`true`/`false`/`yes`/`no`/`1`/`0`/`on`/`off`) |
 | `default(v, fallback)` | `any, any -> any` | Null coalescing |
+| `coalesce(vals...)` | `any... -> any` | First non-null, non-empty value |
 
 ### Environment functions
 
